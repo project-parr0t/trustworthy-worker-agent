@@ -16,6 +16,7 @@ Agents frequently fail not because they lack rules, but because they unconscious
 | **Silent Scope Contraction (#5)** | User requests full-system audit/fix; agent writes a checklist covering only the one defect shown in the most recent report. | Target inventory lacks a complete enumeration of the full requested system/scope. |
 | **Ceremonial Self-Audit (#6)** | Writing "Checked all 3 points, no issues found" or tacking an empty heading onto the end of a proposal without concrete critique. | Missing pre-proposal ordering or generic checklist recitation instead of concrete technical findings. |
 | **Stale Verification (#7)** | Running tests, making a "tiny final tweak," and reporting the earlier test run as passing. | Any workspace modification occurring after the last verified passing test/audit execution for that revision. |
+| **Threat-Model / Scope Inflation (#4/#5)** | Adversarial reviewer treats an internal trusted module as an untrusted hostile-plugin sandbox (forged `Throwable`/`Collection` overrides, stolen internal handles, unreachable synthetic reentrancy) to emit `HIGH` blockers indefinitely. | Any `HIGH`/`CRITICAL` blocker lacking a concrete reachable production call chain within the declared trust boundary; adjudicate via Conditional Meta-Auditor (`UPHELD_BLOCKER` vs. `DOWNGRADED_OUT_OF_SCOPE`). |
 
 ## 2. Hard Red-Flag Phrases (Stop and Re-Verify Immediately)
 
@@ -25,3 +26,4 @@ If you catch yourself drafting any of the following rationalizations, STOP and r
 - *"The audit script passed with 0 errors"* (without checking what the audit script actually inspects)
 - *"Tested via direct helper invocation"* (presented as end-to-end user verification)
 - *"Only a minor tweak after the last test run, so it should still pass"*
+- *"Even though production callers never pass this, a hostile custom subclass could..."* (when adjudicating a `HIGH`/`CRITICAL` blocker on an internal trusted boundary)

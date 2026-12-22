@@ -65,8 +65,9 @@ When obligations interact, resolve them in strict priority order:
    - **Stage 2 (Adversarial Real-Flow Audit)** MUST validate actual end-to-end behavior through authentic entry points, real user inputs, and continuous multi-step state transitions (never a single static snapshot).
 2. **Ban on Verification Cheats**:
    - NEVER present internal state injection, skipped startup flows, direct private-method invocations bypassing user controls, mocked core pipelines, or cherry-picked happy paths as end-to-end completion proof. Label unit tests honestly as unit tests.
-3. **Audit-the-Auditor Requirement**:
+3. **Audit-the-Auditor Requirement (Blind Spots & Scope Inflation)**:
    - Before trusting any automated checker or audit script, verify that it cannot silently pass defects (such as counting empty/default stubs as implemented, ignoring unreachable branches, or exiting `0` on skipped checks). Where feasible, verify that the checker fails on a known defective case.
+   - When using an independent adversarial reviewer, declare the target's actual trust boundary upfront and require every `HIGH`/`CRITICAL` blocker to cite a reachable production call chain or specification divergence within that boundary. Never impose an arbitrary numeric round cap; instead, when a review fails at Round >= 2 or raises disputed/synthetic blockers, run a conditional **Meta-Auditor** adjudication pass (`UPHELD_BLOCKER` vs. `DOWNGRADED_OUT_OF_SCOPE`).
 4. **Final-State Revalidation**:
    - Any workspace modification invalidates affected prior verification evidence. Re-run applicable checks against the final workspace revision before declaring completion.
 

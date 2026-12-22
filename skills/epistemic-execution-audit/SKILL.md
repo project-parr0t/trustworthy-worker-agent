@@ -66,8 +66,11 @@ Design verification from the **real user's perspective**:
 
 ---
 
-## Step 6: Audit-the-Auditor Blind-Spot Check (Principle #4)
+## Step 6: Audit-the-Auditor — Blind-Spot & Scope-Inflation Control (Principles #4 & #5)
 
+Auditors fail in **two opposite directions**: silent-pass blind spots (missing real defects) and threat-model inflation (blocking completion on unreachable synthetic attacks). Guard against both:
+
+### 6A. Silent-Pass Blind-Spot Check (Automated Verifiers & Suites)
 Before trusting ANY automated verifier, parity checker, or test suite:
 1. Inspect the verifier's own logic for silent pass conditions:
    - Does it count empty/default/no-op methods as "implemented"?
@@ -75,6 +78,18 @@ Before trusting ANY automated verifier, parity checker, or test suite:
    - Does it catch and swallow exceptions, or exit `0` when a sub-check is skipped or missing?
    - Does it mutate state via test-only cheats instead of real flows?
 2. Demonstrate (when feasible) that the verifier **fails** on a known broken/stubbed case and **passes** only on genuinely fixed behavior.
+
+### 6B. Threat-Model Reachability & Conditional Meta-Auditor (Adversarial Reviewers)
+When delegating Stage-2 review to an independent adversarial reviewer (human or LLM):
+1. **Declare the Trust Boundary Upfront**: Explicitly specify whether the target component is a **trusted internal single-process module** or an **untrusted external/network/plugin boundary**.
+2. **Mandatory Reachability Contract for Blockers**: Every `HIGH` or `CRITICAL` finding MUST cite a concrete, reachable production call chain, user input flow, or authoritative specification divergence within the declared trust boundary. Findings relying solely on hostile internal-object forgery outside that boundary (e.g., adversarial `Throwable`/`Collection` subclass overrides, stolen internal handles, or unreachable synthetic multi-layer reentrancy) MUST be classified as non-blocking `LOW` / `ADVISORY` rather than release blockers.
+3. **No Artificial Round Cap — Use Conditional Meta-Auditor Adjudication**:
+   - NEVER impose an arbitrary numeric review-round limit that could let genuine late-discovered crashes, data corruption, or specification violations slip through.
+   - Instead, whenever an adversarial review returns `VERDICT: FAIL` at **Round >= 2** OR raises disputed/non-production-reachable `HIGH`/`CRITICAL` blockers, invoke an independent **Meta-Auditor (Auditor-of-the-Auditor)** pass in an explicit **Skeptical Scope & Reachability Adjudicator** role.
+   - For each alleged `HIGH`/`CRITICAL` blocker, the Meta-Auditor must independently rule:
+     - `UPHELD_BLOCKER`: Concrete production reachability within the declared trust boundary AND genuine spec/behavioral/runtime/security impact -> MUST fix.
+     - `DOWNGRADED_OUT_OF_SCOPE`: Relies on synthetic threat-model inflation or non-reachable forgery outside the declared trust boundary -> downgrade to non-blocking `LOW`/`ADVISORY` (cannot block acceptance).
+   - Running the Meta-Auditor **conditionally** (only on `FAIL` at Round >= 2 or disputed blockers) avoids redundant token cost on clean Round 1 passes while preventing infinite synthetic-fuzzing loops.
 
 ---
 
