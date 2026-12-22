@@ -1,0 +1,12 @@
+{
+  "name": "trustworthy-worker-agent",
+  "author": {
+    "name": "project-parr0t",
+    "url": "https://github.com/project-parr0t"
+  },
+  "homepage": "https://github.com/project-parr0t/trustworthy-worker-agent",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/project-parr0t/trustworthy-worker-agent"
+  }
+}
