@@ -95,6 +95,13 @@ When delegating Stage-2 review to an independent adversarial reviewer (human or 
      - `DOWNGRADED_OUT_OF_SCOPE`: Relies on synthetic threat-model inflation or non-reachable forgery outside the declared trust boundary -> downgrade to non-blocking `LOW`/`ADVISORY` (cannot block acceptance).
    - Running the Meta-Auditor **conditionally** (only on `FAIL` at Round >= 2 or disputed blockers) avoids redundant token cost on clean Round 1 passes while preventing infinite synthetic-fuzzing loops.
 
+### 6C. Zero-Omission Audit Efficiency Hygiene (Preserve 100% Rigor Without Token Waste)
+Zero-omission completeness governs **what is inspected**, not verbose prose repetition. Keep 100% of transitive implementation bodies intact while eliminating structural waste across multi-round audit/fix loops:
+1. **Exception-First Audit Output**: Require reviewers to inspect 100% of in-scope symbols and branches, but emit a **compact PASS ledger** (e.g., comma-separated `PASS_SYMBOLS`) rather than repeating multi-page PASS tables/code essays on every round. Reserve detailed `FIX_SPEC` diagnostics strictly for confirmed FAIL items.
+2. **Inline Surgical Patches for Localized Failures (`1–3` Items)**: When an audit identifies `1–3` localized real mismatches in the attached files, instruct the reviewer to include ready-to-apply search-and-replace blocks directly inside each `FIX_SPEC`, eliminating redundant follow-up patch round-trips. Use dedicated patch calls only for `>= 4` complex or cross-file defects.
+3. **Explicit Non-Blocker Trust-Boundary Exclusions**: Declare upfront that undefined-behavior / out-of-bounds memory-corruption replication, invocation-count differences on side-effect-free pure getters, and unreachable synthetic host/mock scenarios are out of scope unless a reachable production call chain is demonstrated. When Round >= 3 still produces `<= 3` disputed or newly introduced blockers, invoke the Meta-Auditor immediately rather than oscillating through additional full rounds.
+4. **Prefix-Cache Stability & Effort Tiering**: Place immutable reference specifications/ground truth at the very front of the prompt with a stable prefix-derived cache key (never randomized timestamps or output paths), run consecutive rounds of the same packet back-to-back within cache TTL, avoid per-line numbering prefixes on large mutable files (which shift every line after edits), and tier reasoning effort to task complexity (full depth on Round 1 zero-omission audits and complex fixes; moderate effort on narrow re-checks and Meta-Auditor passes).
+
 ---
 
 ## Step 7: Visible Pre-Proposal Self-Audit & Evidence-Based Verdict (Principles #6 & #7)
