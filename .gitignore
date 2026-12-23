@@ -6,3 +6,5 @@ __pycache__/
 Thumbs.db
 *.tmp
 .twa_hook_state.json
+ask_astra_audit.log
+*.budget_pause.json

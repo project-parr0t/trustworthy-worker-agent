@@ -28,11 +28,17 @@ trustworthy-worker-agent/
 ├── rules/
 │   └── AGENTS.md                                 # Always-on consolidated policy (< 24 KB)
 ├── skills/
-│   └── epistemic-execution-audit/
-│       ├── SKILL.md                              # 7-step cognitive & execution audit protocol
-│       └── references/
-│           ├── anti_bypass_rubric.md             # Taxonomy of agent self-deception & rejection triggers
-│           └── directive_ledger_template.md      # Reusable ledger, inventory, and verification templates
+│   ├── epistemic-execution-audit/
+│   │   ├── SKILL.md                              # 7-step cognitive & execution audit protocol
+│   │   └── references/
+│   │       ├── anti_bypass_rubric.md             # Taxonomy of agent self-deception & rejection triggers
+│   │       └── directive_ledger_template.md      # Reusable ledger, inventory, and verification templates
+│   └── opencodex-astra/
+│       ├── SKILL.md                              # OpenCodex Astra audit/fix skill with prefix-cache & effort tiering
+│       ├── scripts/
+│       │   └── ask_astra.py                      # Streaming OpenCodex client with --cache-file & runaway budget pause
+│       └── templates/
+│           └── zero_omission_audit_prompt.md     # Exception-first + inline-patch zero-omission audit template
 ├── hooks/
 │   └── enforce_trustworthy_worker.py             # Zero-dependency Python 3 + SQLite mechanical enforcer
 └── tests/
