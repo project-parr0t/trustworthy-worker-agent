@@ -622,6 +622,123 @@ class TestMechanicalHooks(unittest.TestCase):
             )
             self.assertEqual(res["decision"], "allow", f"Lost concurrent read receipt for {f.name}")
 
+    def test_audit_loophole_prompt_blocked_and_incomplete_audit_report_blocks_stop(self) -> None:
+        # Activate FIDELITY_LOCK via PreInvocation
+        run_hook(
+            self.base_payload("PreInvocation", invocationNum=0, lastUserInput="1:1 exact parity with zero omissions."),
+            plugin_data=self.plugin_data,
+        )
+
+        # 1. Writing an audit prompt that excuses omitted leaf bodies MUST BE DENIED!
+        loophole_prompt = (
+            "Do NOT mark REAL_MISMATCH when a native leaf helper body is outside the packet "
+            "and the callback signature matches cleanly."
+        )
+        prompt_path = self.artifacts / "audit_prompt.txt"
+        deny_loophole = run_hook(
+            self.base_payload(
+                "PreToolUse",
+                toolCall={"id": "al-1", "name": "write_file", "args": {"Path": str(prompt_path), "Content": loophole_prompt}},
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(deny_loophole["decision"], "deny")
+        self.assertIn("AUDIT-LOOPHOLE BLOCKED", deny_loophole["reason"])
+
+        # 2. Writing a strict zero-omission prompt MUST BE ALLOWED!
+        strict_prompt = (
+            "Every transitive implementation body must be present. "
+            "If any leaf body is missing, return VERDICT: FAIL (MISSING_BODY)."
+        )
+        allow_strict = run_hook(
+            self.base_payload(
+                "PreToolUse",
+                toolCall={"id": "al-2", "name": "write_file", "args": {"Path": str(prompt_path), "Content": strict_prompt}},
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(allow_strict["decision"], "allow")
+
+        # 3. Audit report claiming VERDICT: PASS while citing Evidence limitations / omitted body MUST block Stop!
+        bad_report = self.artifacts / "R1_module_audit.md"
+        bad_report.write_text(
+            "# Audit Summary\n\n"
+            "## Evidence limitations\n"
+            "- Helper implementation body is absent from the packet; cannot be independently verified.\n\n"
+            "VERDICT: PASS\n",
+            encoding="utf-8",
+        )
+        run_hook(
+            self.base_payload(
+                "PostToolUse",
+                toolCall={
+                    "id": "aud-1",
+                    "name": "run_command",
+                    "args": {"CommandLine": f'python run_auditor.py --out "{bad_report}"'},
+                },
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.append_transcript(
+            {"step_index": 30, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "모든 감사를 완료했습니다."}
+        )
+        stop_incomplete = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(stop_incomplete["decision"], "continue")
+        self.assertIn("INCOMPLETE-AUDIT STOP BLOCK", stop_incomplete["reason"])
+
+        # 4. A clean next-round report (R2_module_audit.md) with zero omissions supersedes R1 and unlocks Stop!
+        good_report = self.artifacts / "R2_module_audit.md"
+        good_report.write_text(
+            "# Audit Summary\n\n"
+            "All 12 functions and 100% of transitive callee bodies directly compared. Zero omissions.\n\n"
+            "VERDICT: PASS\n",
+            encoding="utf-8",
+        )
+        run_hook(
+            self.base_payload(
+                "PostToolUse",
+                toolCall={
+                    "id": "aud-2",
+                    "name": "run_command",
+                    "args": {"CommandLine": f'python run_auditor.py --out "{good_report}"'},
+                },
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+    def test_unexpanded_shell_var_push_denied_without_ghost_obligation(self) -> None:
+        # `git -C $repo push` MUST still fail-closed deny on push, without creating a permanent ghost key.
+        deny_var_push = run_hook(
+            self.base_payload(
+                "PreToolUse",
+                toolCall={"id": "gp-1", "name": "run_command", "args": {"CommandLine": "git -C $repo push origin main"}},
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(deny_var_push["decision"], "deny")
+        self.assertIn("UNSIGNED-COMMIT PUSH BLOCKED", deny_var_push["reason"])
+
+        self.append_transcript(
+            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Checking status."}
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

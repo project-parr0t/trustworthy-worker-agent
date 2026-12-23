@@ -70,14 +70,18 @@ Design verification from the **real user's perspective**:
 
 Auditors fail in **two opposite directions**: silent-pass blind spots (missing real defects) and threat-model inflation (blocking completion on unreachable synthetic attacks). Guard against both:
 
-### 6A. Silent-Pass Blind-Spot Check (Automated Verifiers & Suites)
-Before trusting ANY automated verifier, parity checker, or test suite:
+### 6A. Silent-Pass Blind-Spot & Transitive-Completeness Check (Automated Verifiers & Audit Packets)
+Before trusting ANY automated verifier, parity checker, audit packet builder, or test suite:
 1. Inspect the verifier's own logic for silent pass conditions:
    - Does it count empty/default/no-op methods as "implemented"?
    - Does it check symbol/key counts instead of semantic behavior?
    - Does it catch and swallow exceptions, or exit `0` when a sub-check is skipped or missing?
    - Does it mutate state via test-only cheats instead of real flows?
-2. Demonstrate (when feasible) that the verifier **fails** on a known broken/stubbed case and **passes** only on genuinely fixed behavior.
+2. **Transitive Body Completeness (No Signature-Only Audits)**:
+   - Under fidelity or exhaustive mandates, verify that every audit packet includes **100% of transitive implementation bodies** on BOTH the authoritative reference side and the target implementation side (including internal helpers, callee chains, and surrounding runtime/scheduler layers).
+   - If a packet exceeds token/size budgets, **split it into smaller complete packets**—NEVER omit callee bodies or instruct an auditor to ignore/pass missing bodies (`Evidence limitations` / `body absent from packet`).
+   - Require every audit packet builder and reviewer to fail (`MISSING_BODY` / `AUDIT_INCOMPLETE`) whenever any required implementation body is absent.
+3. Demonstrate (when feasible) that the verifier **fails** on a known broken/stubbed/omitted case and **passes** only on genuinely fixed behavior.
 
 ### 6B. Threat-Model Reachability & Conditional Meta-Auditor (Adversarial Reviewers)
 When delegating Stage-2 review to an independent adversarial reviewer (human or LLM):

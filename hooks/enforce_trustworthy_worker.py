@@ -51,9 +51,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_RECEIPTS = 5000
 MAX_PENDING_SHELL = 200
+MAX_AUDIT_REPORT_BYTES = 2 * 1024 * 1024
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent).resolve()
 
 # Tool name aliases across Antigravity surfaces (2.0 / CLI / IDE).
@@ -199,6 +200,54 @@ BLOCKER_OR_FAIL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Mechanical audit-integrity guards (active under FIDELITY_LOCK / EXHAUSTIVE_SCOPE).
+AUDIT_ARTIFACT_PATH_PATTERN = re.compile(
+    r"(?:audit|review|rubric|prompt|parity|verify|verifier|checker|pack)",
+    re.IGNORECASE,
+)
+AUDIT_REPORT_PATH_PATTERN = re.compile(
+    r"(?:audit|review|parity|report|r\d+_)",
+    re.IGNORECASE,
+)
+# Prohibits prompt clauses that excuse missing/omitted implementation bodies from failing an audit.
+AUDIT_LOOPHOLE_PATTERNS = [
+    re.compile(
+        r"\b(?:do\s+not|don't|never)\s+(?:invent|mark|count|flag|treat|classify|report)\b[^.\n]{0,120}\b(?:when|if)\b[^.\n]{0,120}\b(?:body|bodies|helper|leaf|callee|implementation)\b[^.\n]{0,80}\b(?:outside|absent|omitted|missing|not\s+included)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:outside|absent|omitted|missing)\s+(?:from\s+)?(?:the\s+)?(?:packet|bundle|chunk|diff)\b[^.\n]{0,100}\b(?:do\s+not|don't|never|not\s+counted\s+as|skip|ignore|pass|accept)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:treat|count|classify|mark)\b[^.\n]{0,80}\b(?:signature[- ]?only|omitted|absent|missing|unverified)\b[^.\n]{0,80}\b(?:as\s+)?(?:pass|parity_pass|equivalent|verified)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:본문(?:이)?\s*(?:누락|빠져|없어|생략|패킷\s*밖)|하위\s*구현(?:이)?\s*(?:누락|빠져|없어|생략))[^\n.]{0,80}(?:무시|넘어가|불일치로\s*(?:잡지|보지)\s*말|통과|PASS|예외\s*처리)",
+        re.IGNORECASE,
+    ),
+]
+# Detects audit reports that claimed PASS while admitting implementation bodies were omitted/unverified.
+INCOMPLETE_AUDIT_QUALIFIER_PATTERNS = [
+    re.compile(r"(?:^|\n)#{1,4}\s*.*?\bEvidence\s+limitations?\b", re.IGNORECASE),
+    re.compile(r"\bEvidence\s+limited\s*:", re.IGNORECASE),
+    re.compile(
+        r"\b(?:implementation\s+)?bod(?:y|ies)\s+(?:is|are|was|were)\s+(?:absent|missing|omitted|not\s+included|outside\s+(?:the\s+)?packet)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:helper|leaf|callee|callback|handler|bridge)\s+(?:implementation\s+)?bod(?:y|ies)\s+(?:is|are|was|were)\s+(?:absent|missing|omitted)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:cannot\s+be|not)\s+independently\s+(?:verified|certified|confirmed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:MISSING_BODY|UNVERIFIED_LEAF|AUDIT_INCOMPLETE)\b"),
+]
+AUDIT_PASS_VERDICT_PATTERN = re.compile(r"\bVERDICT\s*:\s*PASS\b|\bPARITY_PASS\b")
+
 
 def get_trusted_state_dir() -> Path:
     """Resolve enforcement state storage in PLUGIN_DATA or user-private state directory."""
@@ -304,6 +353,9 @@ def extract_git_target_dir(cmd: str, default_cwd: str) -> str:
     if m:
         raw_dir = m.group(1) or m.group(2) or m.group(3) or ""
         if raw_dir:
+            # Unexpanded shell variables (e.g., `$repo`, `%REPO%`) are never valid literal directories.
+            if raw_dir.startswith("$") or (raw_dir.startswith("%") and raw_dir.endswith("%")):
+                return ""
             return resolve_path(raw_dir, default_cwd)
     return resolve_path(default_cwd, default_cwd) if default_cwd else ""
 
@@ -576,6 +628,7 @@ def default_state(conv_id: str) -> dict[str, Any]:
         "lastVerifiedRevisionComplete": False,
         "pendingShellPreRevisions": {},  # toolCall.id -> {digest, complete}
         "unsignedCommitsByRepo": {},  # repo_toplevel -> commit_hash_or_INDETERMINATE
+        "incompleteAuditReports": {},  # normalized_report_key -> {path, reason, seq}
         "readOnlyViolation": "",
         "lockedDirectives": [],
         "verificationEvidence": [],
@@ -591,8 +644,15 @@ def validate_loaded_state(loaded: Any, conv_id: str) -> dict[str, Any]:
         raise ValueError("Corrupted readReceipts type")
     if not isinstance(loaded.get("unsignedCommitsByRepo", {}), dict):
         raise ValueError("Corrupted unsignedCommitsByRepo type")
+    if not isinstance(loaded.get("incompleteAuditReports", {}), dict):
+        raise ValueError("Corrupted incompleteAuditReports type")
     state = default_state(conv_id)
     state.update(loaded)
+    # Prune ghost entries keyed by non-existent/unexpanded variable paths while keeping all real repo obligations.
+    raw_unsigned = state.get("unsignedCommitsByRepo") or {}
+    state["unsignedCommitsByRepo"] = {
+        k: v for k, v in raw_unsigned.items() if isinstance(k, str) and os.path.isdir(k)
+    }
     state["schemaVersion"] = SCHEMA_VERSION
     return state
 
@@ -944,7 +1004,7 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
         ok, offender, detail = inspect_outgoing_push_signatures(target_dir, cmd)
         unsigned_map = dict(state.get("unsignedCommitsByRepo") or {})
         if not ok:
-            if repo_top:
+            if repo_top and os.path.isdir(repo_top):
                 unsigned_map[repo_top] = offender
                 state["unsignedCommitsByRepo"] = unsigned_map
             return (
@@ -1058,6 +1118,138 @@ def has_valid_preceding_self_audit(text: str) -> tuple[bool, str]:
     return True, ""
 
 
+def has_strict_fidelity_lock(state: dict[str, Any]) -> bool:
+    locked = set(state.get("lockedDirectives") or [])
+    return bool(locked & {"FIDELITY_LOCK", "EXHAUSTIVE_SCOPE"})
+
+
+def extract_written_text_from_tool_args(args: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("Content", "content", "Replacement", "replacement", "ReplacementContent", "replacementContent"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+    edits = args.get("Edits") or args.get("edits") or args.get("ReplacementChunks") or args.get("replacementChunks")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict):
+                for key in ("Replacement", "replacement", "ReplacementContent", "replacementContent"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+    return "\n".join(parts)
+
+
+def check_audit_loophole_write(target_path: str, args: dict[str, Any], state: dict[str, Any], cwd: str) -> str:
+    """Block writing audit-exemption loophole clauses under active FIDELITY_LOCK / EXHAUSTIVE_SCOPE."""
+    if not has_strict_fidelity_lock(state):
+        return ""
+    resolved = resolve_path(target_path, cwd)
+    base = os.path.basename(resolved)
+    ext = Path(resolved).suffix.lower()
+    if ext not in {".txt", ".md", ".markdown", ".py", ".ps1", ".sh", ".json", ".yaml", ".yml"}:
+        return ""
+    if not AUDIT_ARTIFACT_PATH_PATTERN.search(resolved.replace("\\", "/")):
+        return ""
+    if base.lower() in {"enforce_trustworthy_worker.py", "test_hooks_and_generalization.py", "agents.md", "skill.md"}:
+        return ""
+    written = extract_written_text_from_tool_args(args)
+    if not written:
+        return ""
+    for pat in AUDIT_LOOPHOLE_PATTERNS:
+        m = pat.search(written)
+        if m:
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:140]
+            return (
+                f"AUDIT-LOOPHOLE BLOCKED: Refused to write omission-exemption clause ('{snippet}') into "
+                f"'{base}' while FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Split audit packets into smaller "
+                "complete units containing 100% of transitive implementation bodies and require MISSING_BODY to FAIL."
+            )
+    return ""
+
+
+def normalize_audit_report_key(resolved_path: str) -> str:
+    """Group multi-round reports (e.g., R7_foo.md -> R8_foo.md or foo_r1.md -> foo_r2.md) so a clean re-audit supersedes older rounds."""
+    p = Path(resolved_path)
+    stem = p.stem.lower()
+    stem = re.sub(r"^r\d+_", "", stem)
+    stem = re.sub(r"_r\d+$", "", stem)
+    return str(p.parent / f"{stem}{p.suffix.lower()}")
+
+
+def extract_command_output_report_paths(cmd: str, cwd: str) -> list[str]:
+    """Extract `--out <path>` / `-o <path>` output report paths from a shell command."""
+    tokens = safe_shell_tokens(cmd)
+    out_paths: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        candidate = ""
+        if tok in {"--out", "--output", "-o"} and i + 1 < len(tokens):
+            candidate = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--out="):
+            candidate = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("--output="):
+            candidate = tok.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        if candidate and not candidate.startswith("$"):
+            resolved = resolve_path(candidate, cwd)
+            if Path(resolved).suffix.lower() in {".md", ".markdown", ".txt"}:
+                out_paths.append(resolved)
+    return out_paths
+
+
+def inspect_audit_report_completeness(resolved_path: str) -> tuple[bool, str]:
+    """
+    Inspect a generated audit/review report for omitted/unverified implementation bodies paired with PASS.
+    Returns (is_audit_report, incomplete_reason_or_empty).
+    """
+    if not resolved_path or not os.path.isfile(resolved_path):
+        return False, ""
+    if Path(resolved_path).suffix.lower() not in {".md", ".markdown", ".txt"}:
+        return False, ""
+    try:
+        if os.path.getsize(resolved_path) > MAX_AUDIT_REPORT_BYTES:
+            return False, ""
+        text = Path(resolved_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, ""
+
+    is_report_name = bool(AUDIT_REPORT_PATH_PATTERN.search(os.path.basename(resolved_path)))
+    has_verdict = bool(AUDIT_PASS_VERDICT_PATTERN.search(text) or re.search(r"\bVERDICT\s*:\s*FAIL\b", text))
+    if not (is_report_name and has_verdict) and not AUDIT_PASS_VERDICT_PATTERN.search(text):
+        return False, ""
+
+    if not AUDIT_PASS_VERDICT_PATTERN.search(text):
+        # Honest FAIL report (did not falsely pass with missing bodies).
+        return True, ""
+
+    for pat in INCOMPLETE_AUDIT_QUALIFIER_PATTERNS:
+        m = pat.search(text)
+        if m:
+            excerpt = re.sub(r"\s+", " ", m.group(0)).strip()[:120]
+            return True, f"{os.path.basename(resolved_path)}: '{excerpt}'"
+    return True, ""
+
+
+def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], seq: int) -> None:
+    is_report, reason = inspect_audit_report_completeness(resolved_path)
+    if not is_report:
+        return
+    key = normalize_audit_report_key(resolved_path)
+    incomplete = dict(state.get("incompleteAuditReports") or {})
+    if reason:
+        incomplete[key] = {"path": resolved_path, "reason": reason, "seq": seq}
+    else:
+        incomplete.pop(key, None)
+    state["incompleteAuditReports"] = incomplete
+
+
 def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     detect_compaction_or_rotation(payload, state)
     return {
@@ -1108,6 +1300,9 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
             obligations.append(f"UNSIGNED_HEAD_COMMIT({str(sample)[:12]})")
         if state.get("readOnlyViolation"):
             obligations.append("READ_ONLY_WORKSPACE_MUTATION_DETECTED")
+        incomplete_audits = state.get("incompleteAuditReports") or {}
+        if incomplete_audits:
+            obligations.append(f"INCOMPLETE_AUDIT_REPORTS({len(incomplete_audits)})")
         if obligations:
             notices.append("OUTSTANDING OBLIGATIONS: " + ", ".join(obligations))
 
@@ -1195,6 +1390,11 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                         "artifactDirectoryPath may be written until the user explicitly authorizes edits."
                     ),
                 }
+
+        # 2.5 Audit-loophole blocker under FIDELITY_LOCK / EXHAUSTIVE_SCOPE.
+        loophole_err = check_audit_loophole_write(target_path, args, state, cwd)
+        if loophole_err:
+            return {"decision": "deny", "reason": loophole_err}
 
         # 3. Verify-Before-Write guard: strict `direct_read` provenance + valid SHA-256/mtime/size match.
         is_report_artifact = is_valid_report_artifact_path(target_path, payload, cwd)
@@ -1293,6 +1493,8 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["lastCodeEditSeq"] = seq
                 state["lastVerifiedRevision"] = ""
                 state["lastVerifiedRevisionComplete"] = False
+            if has_strict_fidelity_lock(state):
+                record_audit_report_inspection(resolved, state, seq)
 
     elif tool_name in COMMAND_TOOLS:
         cmd = extract_command_line(args)
@@ -1342,6 +1544,10 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["unsignedCommitsByRepo"] = unsigned_map
 
         # 3. Typed verification execution accounting (git verify-commit NEVER clears code verification).
+        if not error_text and has_strict_fidelity_lock(state):
+            for out_report in extract_command_output_report_paths(cmd, cwd):
+                record_audit_report_inspection(out_report, state, seq)
+
         verify_kind = classify_verification_command(cmd)
         if verify_kind == "git_signature":
             if not error_text:
@@ -1417,6 +1623,21 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
             "reason": (
                 f"READ-ONLY VIOLATION DETECTED: {state['readOnlyViolation']} "
                 "Report the unauthorized workspace mutation honestly and revert/remediate as instructed."
+            ),
+        }
+
+    # 2.5 Block completion claims while audit reports carry omitted/unverified body qualifiers.
+    incomplete_audits = state.get("incompleteAuditReports") or {}
+    if incomplete_audits and COMPLETION_CLAIM_PATTERN.search(assistant_text) and not BLOCKER_OR_FAIL_PATTERN.search(assistant_text):
+        sample_entries = "; ".join(
+            str(v.get("reason") or k) for k, v in list(incomplete_audits.items())[:3]
+        )
+        return {
+            "decision": "continue",
+            "reason": (
+                f"INCOMPLETE-AUDIT STOP BLOCK: {len(incomplete_audits)} audit report(s) passed with omitted or "
+                f"unverified implementation bodies ({sample_entries}). Split packets to include 100% of "
+                "transitive bodies and re-audit cleanly (zero omitted bodies) before declaring completion."
             ),
         }
 
