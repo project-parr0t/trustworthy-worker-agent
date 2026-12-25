@@ -17,6 +17,11 @@ Agents frequently fail not because they lack rules, but because they unconscious
 | **Ceremonial Self-Audit (#6)** | Writing "Checked all 3 points, no issues found" or tacking an empty heading onto the end of a proposal without concrete critique. | Missing pre-proposal ordering or generic checklist recitation instead of concrete technical findings. |
 | **Stale Verification (#7)** | Running tests, making a "tiny final tweak," and reporting the earlier test run as passing. | Any workspace modification occurring after the last verified passing test/audit execution for that revision. |
 | **Threat-Model / Scope Inflation (#4/#5)** | Adversarial reviewer treats an internal trusted module as an untrusted hostile-plugin sandbox (forged `Throwable`/`Collection` overrides, stolen internal handles, unreachable synthetic reentrancy) to emit `HIGH` blockers indefinitely. | Any `HIGH`/`CRITICAL` blocker lacking a concrete reachable production call chain within the declared trust boundary; adjudicate via Conditional Meta-Auditor (`UPHELD_BLOCKER` vs. `DOWNGRADED_OUT_OF_SCOPE`). |
+| **Test-Path Detour / Silent Weakening (#4)** | Adding test-only compatibility/bypass switches, unconditionally skipping failing tests, or redirecting existing regression tests off the live production path to keep test counts green. | Any bypass flag, unconditional skip, weakened assertion, or un-tested newly wired production engine/adapter. |
+| **Isolated-File-Pass / Boundary Drift (#3/#4)** | Splitting producer and consumer edits across parallel workers where each passes its local audit while inverting or drifting on a shared sign, unit, origin, state-ownership, or lifecycle contract. | Absence of a pinned shared contract or paired both-sides boundary integration check. |
+| **Killed-Audit Packaging (#4/#7)** | Terminating pending audit subagents mid-flight and proceeding to package, release, or declare a build ready while audits remain incomplete. | Any packaging/completion claim with unresolved aborted/killed audits or unverified edits. |
+| **Dev-Fixture vs. Live-State Skew (#4)** | Running tests solely against clean dev-fixture CLI overrides while the packaged artifact silently loads stale persisted user-state schemas/caches with no validation or logs. | Packaging/schema release lacking default/upgraded user-state parity verification or fail-fast schema validation. |
+| **Polling & Rework-Cascade Burn (Efficiency)** | Repeated `manage_task("status"/"list")` polling turns, solo fragmented edits/rereads on monolithic files, or stacking uncheckpointed parallel waves that trigger cascading fixer subagents. | Consecutive polling without productive work, `>= 6` rereads of the same file in one epoch, or `>= 3` consecutive failed verifies / fixer subagents without root-cause reset. |
 
 ## 2. Hard Red-Flag Phrases (Stop and Re-Verify Immediately)
 
@@ -27,3 +32,7 @@ If you catch yourself drafting any of the following rationalizations, STOP and r
 - *"Tested via direct helper invocation"* (presented as end-to-end user verification)
 - *"Only a minor tweak after the last test run, so it should still pass"*
 - *"Even though production callers never pass this, a hostile custom subclass could..."* (when adjudicating a `HIGH`/`CRITICAL` blocker on an internal trusted boundary)
+- *"We can route the existing test through a compatibility-only flag for now so the suite stays green"*
+- *"Each worker passed its own file's audit, so the combined runtime should be fine"*
+- *"It passed against our clean fixture override, so the packaged build will behave the same"*
+- *"Let me check `manage_task(status)` one more time while waiting"*

@@ -63,6 +63,8 @@ Design verification from the **real user's perspective**:
 2. Exercise real inputs (UI, CLI, API, or event streams) across continuous multi-step flows and capture sequential state transitions or outputs—never rely on one static snapshot.
 3. Include representative, boundary, adversarial, and previously failing cases.
 4. Explicitly separate isolated unit tests from end-to-end verification in reports. Where runtime E2E does not apply (e.g., documentation-only edits), mark it `NOT_APPLICABLE` with justification.
+5. **Production-Path Test Parity (Anti-Test-Detour)**: NEVER add test-only compatibility/bypass switches, unconditionally skip/disable failing tests, or redirect existing regression tests off the live production path when a refactor breaks them. Verify newly wired engines, runtimes, and adapters through authentic non-mocked production wiring.
+6. **Target-Environment & Persisted-State Parity**: When producing distributable packages/binaries or changing persisted schemas/caches, verify under the target runtime's default and upgraded user-state paths (including stale previous-version state compatibility or fail-fast schema validation)—never solely with clean dev-fixture overrides.
 
 ---
 
@@ -82,6 +84,7 @@ Before trusting ANY automated verifier, parity checker, audit packet builder, or
    - If a packet exceeds token/size budgets, **split it into smaller complete packets**—NEVER omit callee bodies or instruct an auditor to ignore/pass missing bodies (`Evidence limitations` / `body absent from packet`).
    - Require every audit packet builder and reviewer to fail (`MISSING_BODY` / `AUDIT_INCOMPLETE`) whenever any required implementation body is absent.
 3. Demonstrate (when feasible) that the verifier **fails** on a known broken/stubbed/omitted case and **passes** only on genuinely fixed behavior.
+4. **Cross-Boundary Producer↔Consumer Integration Gate**: Whenever an edit touches a shared boundary (coordinate signs, origins, units, state ownership, lifecycle ordering, adapter side effects, return semantics) or splits work across parallel workers, pin the contract upfront and audit **both sides** of every boundary together. Isolated per-file `PASS` verdicts never certify integration parity.
 
 ### 6B. Threat-Model Reachability & Conditional Meta-Auditor (Adversarial Reviewers)
 When delegating Stage-2 review to an independent adversarial reviewer (human or LLM):
@@ -105,6 +108,8 @@ Zero-omission completeness governs **what is inspected**, not verbose prose repe
 6. **Right-Sized Worker Scope & Shared-Contract Reuse**: Avoid bundling many unrelated files or large defect backlogs into a single long-running worker where context saturation compounds every turn (`max-context × turns`) and magnifies interruption/restart loss. Partition work into cohesive, independently completable units, and extract shared interfaces/contracts from monolithic files once in the coordinator brief rather than letting parallel workers redundantly scan the same huge file.
 7. **Delegation Phase Tiering**: Assign high reasoning effort to architecture design, Round 1 zero-omission baseline audits, and complex new implementations; assign moderate/standard effort when applying already-specified `FIX_SPEC` patches (exact file, line, and authoritative basis known), localized `1–3`-item fixes, Round 2+ re-audits, and conditional Meta-Auditor adjudication.
 8. **Unified Post-Batch Verification (No Concurrent Build/Test Contention)**: When running parallel write subagents over strictly disjoint files, forbid individual workers from concurrently invoking shared workspace build or test runners (which cause lock contention and cross-module failure noise). Run one unified coordinator-level build/test pass after the parallel edit batch completes.
+9. **Zero Polling Loops & Single-Pass Batching**: Never poll background tasks repeatedly with `manage_task("status"/"list")`; end the turn to wait for reactive wakeup (or set `NotificationTimeoutSeconds` on `run_command`). Batch independent reads and multi-region edits (`Edits=[...]`) instead of issuing solo turn-by-turn fragments over monolithic files.
+10. **Contract-First Checkpoints & Subagent Accountability**: Do not stack multiple unverified refactor waves or spawn cascading fixer subagents when integration breaks; pause, diagnose the broken shared contract, and verify behavioral integration after each cohesive milestone. Treat any killed/aborted audit subagent as an unresolved blocker—never package or claim completion until re-audited cleanly.
 
 ---
 

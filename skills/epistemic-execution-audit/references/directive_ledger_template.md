@@ -30,3 +30,11 @@
 | Auditor / Check Script | Invariant Claimed | Potential Blind Spots Inspected | Negative Proof (Fails on Known Defect?) | Final Trust Verdict |
 | :--- | :--- | :--- | :--- | :--- |
 | `<script / test>` | `<what it checks>` | `<empty stubs? skipped steps? silent exit 0?>` | `<observed failure on broken case>` | `TRUSTED` / `NEEDS_FIX` |
+
+---
+
+## 5. Cross-Boundary Contract & Production-Path Verification Matrix (Principle #3 & #4)
+
+| Boundary / Interface | Producer (`file:line`) | Consumer (`file:line`) | Pinned Shared Contract (Units / Sign / Ownership / Order) | Live Non-Mocked Production Test | Default/Upgraded State Tested? | Verdict (`PASS` / `FAIL`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `<boundary name>` | `<producer>` | `<consumer>` | `<exact contract invariant>` | `<test invoking real production wiring>` | `Yes` / `No` / `N/A` | `PENDING` |

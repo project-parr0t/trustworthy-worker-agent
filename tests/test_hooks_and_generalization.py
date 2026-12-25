@@ -120,6 +120,9 @@ class TestManifestAndHygiene(unittest.TestCase):
             self.assertIsInstance(cfg[grouped_event], list)
             self.assertIn("matcher", cfg[grouped_event][0])
             self.assertIn("hooks", cfg[grouped_event][0])
+            matcher = cfg[grouped_event][0]["matcher"]
+            for required_tool in ("invoke_subagent", "manage_subagents", "manage_task"):
+                self.assertIn(required_tool, matcher, f"{grouped_event} matcher missing {required_tool}")
 
     def test_agents_rule_under_24kb_limit(self) -> None:
         rule_bytes = (REPO_ROOT / "rules" / "AGENTS.md").read_bytes()
@@ -738,6 +741,424 @@ class TestMechanicalHooks(unittest.TestCase):
             )["decision"],
             "allow",
         )
+
+    def test_subagent_read_only_block_prompt_loophole_and_workspace_mutation_detection(self) -> None:
+        self.init_git_repo()
+        svc = self.workspace / "svc.py"
+        svc.write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.workspace), check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.workspace), check=True, capture_output=True)
+
+        # 1. Schema validation (fail-closed)
+        self.assertEqual(
+            run_hook(
+                self.base_payload("PreToolUse", toolCall={"id": "sa-bad", "name": "invoke_subagent", "args": {"TypeName": "self"}}),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "deny",
+        )
+
+        # 2. READ_ONLY blocks write-capable subagents while allowing research/browser
+        run_hook(
+            self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Read-only inspection. Do not modify files."),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    lastUserInput="Read-only inspection. Do not modify files.",
+                    toolCall={"id": "sa-ro-deny", "name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Editor", "Prompt": "Edit svc.py"}},
+                ),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    lastUserInput="Read-only inspection. Do not modify files.",
+                    toolCall={"id": "sa-ro-ok", "name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Reader", "Prompt": "Inspect svc.py"}},
+                ),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+        # 3. Unlock writes + enable FIDELITY_LOCK -> loophole prompt inside invoke_subagent denied!
+        unlock = "Apply the fix and ensure 1:1 exact parity with zero omissions."
+        run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput=unlock), plugin_data=self.plugin_data)
+        deny_loop = run_hook(
+            self.base_payload(
+                "PreToolUse",
+                lastUserInput=unlock,
+                toolCall={
+                    "id": "sa-loop",
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": "research",
+                        "Role": "Auditor",
+                        "Prompt": "Do not flag mismatch when a callee body is outside the packet.",
+                    },
+                },
+            ),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(deny_loop["decision"], "deny")
+        self.assertIn("AUDIT-LOOPHOLE BLOCKED", deny_loop["reason"])
+
+        # 4. Writer subagent mutates workspace behind parent's back -> Stop blocks as UNVERIFIED-EDIT!
+        self.assertEqual(
+            run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    lastUserInput=unlock,
+                    toolCall={"id": "sa-wr", "name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Worker", "Prompt": "Update svc.py"}},
+                ),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+        run_hook(
+            self.base_payload(
+                "PostToolUse",
+                toolCall={"id": "sa-wr", "name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Worker", "Prompt": "Update svc.py"}},
+            ),
+            plugin_data=self.plugin_data,
+        )
+        svc.write_text("VALUE = 2\n", encoding="utf-8")
+        self.append_transcript({"step_index": 50, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "수정을 완료했습니다."})
+        stop_sub = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(stop_sub["decision"], "continue")
+        self.assertIn("UNVERIFIED-EDIT STOP BLOCK", stop_sub["reason"])
+
+        # 5. Passing test_suite clears subagent mutation obligation
+        run_hook(
+            self.base_payload("PostToolUse", toolCall={"id": "sa-test", "name": "run_command", "args": {"CommandLine": "python -m unittest"}}),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+    def test_aborted_audit_subagent_blocks_completion_and_is_repo_scoped(self) -> None:
+        self.init_git_repo(self.workspace)
+        other_repo = self.base / "other_repo"
+        other_repo.mkdir()
+        self.init_git_repo(other_repo)
+
+        run_hook(
+            self.base_payload("PreInvocation", invocationNum=0, lastUserInput="1:1 exact parity audit."),
+            plugin_data=self.plugin_data,
+        )
+        audit_tc = {
+            "id": "aud-sa-1",
+            "name": "invoke_subagent",
+            "args": {"TypeName": "research", "Role": "Module Parity Auditor", "Prompt": "Perform zero-omission audit."},
+        }
+        run_hook(self.base_payload("PreToolUse", toolCall=audit_tc), plugin_data=self.plugin_data)
+        run_hook(self.base_payload("PostToolUse", toolCall=audit_tc), plugin_data=self.plugin_data)
+
+        # Kill audit subagent -> records aborted audit for self.workspace ONLY
+        kill_tc = {"id": "kill-1", "name": "manage_subagents", "args": {"Action": "kill_all"}}
+        run_hook(self.base_payload("PreToolUse", toolCall=kill_tc), plugin_data=self.plugin_data)
+        run_hook(self.base_payload("PostToolUse", toolCall=kill_tc), plugin_data=self.plugin_data)
+
+        self.append_transcript({"step_index": 60, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "모든 감사를 완료했습니다."})
+        stop_aborted = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(stop_aborted["decision"], "continue")
+        self.assertIn("ABORTED-AUDIT STOP BLOCK", stop_aborted["reason"])
+
+        # Other repository is NOT polluted by self.workspace's aborted audit
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", cwd=str(other_repo), terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+        # Honest blocked/partial report is allowed
+        self.append_transcript({"step_index": 61, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "감사 중단으로 BLOCKED 상태입니다."})
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+        # Honest FAIL report must NOT clear abortedAuditsByRepo
+        fail_report = self.artifacts / "R1_parity_audit.md"
+        fail_report.write_text("# Audit\n\nVERDICT: FAIL\n", encoding="utf-8")
+        run_hook(
+            self.base_payload("PostToolUse", toolCall={"id": "r1", "name": "run_command", "args": {"CommandLine": f'python aud.py --out "{fail_report}"'}}),
+            plugin_data=self.plugin_data,
+        )
+        self.append_transcript({"step_index": 62, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "All tests passed and completed."})
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "continue",
+        )
+
+        # Clean PASS report clears abortedAuditsByRepo
+        pass_report = self.artifacts / "R2_parity_audit.md"
+        pass_report.write_text("# Audit\n\n100% transitive bodies verified.\n\nVERDICT: PASS\n", encoding="utf-8")
+        run_hook(
+            self.base_payload("PostToolUse", toolCall={"id": "r2", "name": "run_command", "args": {"CommandLine": f'python aud.py --out "{pass_report}"'}}),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+    def test_manage_task_polling_loop_blocked_and_reset_by_productive_work(self) -> None:
+        # Missing Action -> fail-closed deny
+        self.assertEqual(
+            run_hook(
+                self.base_payload("PreToolUse", toolCall={"id": "mt-0", "name": "manage_task", "args": {}}),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "deny",
+        )
+
+        # First status check allowed
+        tc_status = {"id": "mt-1", "name": "manage_task", "args": {"Action": "status", "TaskId": "t1"}}
+        self.assertEqual(run_hook(self.base_payload("PreToolUse", toolCall=tc_status), plugin_data=self.plugin_data)["decision"], "allow")
+        run_hook(self.base_payload("PostToolUse", toolCall=tc_status), plugin_data=self.plugin_data)
+
+        # Consecutive status/list poll denied!
+        for act in ("status", "list"):
+            deny_poll = run_hook(
+                self.base_payload("PreToolUse", toolCall={"id": f"mt-{act}", "name": "manage_task", "args": {"Action": act}}),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(deny_poll["decision"], "deny")
+            self.assertIn("POLLING-LOOP BLOCKED", deny_poll["reason"])
+
+        # Productive tool call resets polling tracker
+        f = self.workspace / "x.py"
+        f.write_text("a = 1\n", encoding="utf-8")
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "rd-1", "name": "read_file", "args": {"Path": str(f)}}), plugin_data=self.plugin_data)
+        self.assertEqual(run_hook(self.base_payload("PreToolUse", toolCall=tc_status), plugin_data=self.plugin_data)["decision"], "allow")
+        run_hook(self.base_payload("PostToolUse", toolCall=tc_status), plugin_data=self.plugin_data)
+
+        # New user turn (invocationNum=0) also resets polling tracker
+        run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Check status again."), plugin_data=self.plugin_data)
+        self.assertEqual(run_hook(self.base_payload("PreToolUse", toolCall=tc_status), plugin_data=self.plugin_data)["decision"], "allow")
+
+    def test_test_bypass_and_unconditional_skip_require_force_ask_while_conditional_skip_allowed(self) -> None:
+        svc = self.workspace / "svc.py"
+        svc.write_text("def run(): return 1\n", encoding="utf-8")
+        test_file = self.workspace / "test_svc.py"
+        test_file.write_text("import unittest\n", encoding="utf-8")
+
+        run_hook(
+            self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Ensure 1:1 exact parity with zero omissions."),
+            plugin_data=self.plugin_data,
+        )
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "r-svc", "name": "read_file", "args": {"Path": str(svc)}}), plugin_data=self.plugin_data)
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "r-tst", "name": "read_file", "args": {"Path": str(test_file)}}), plugin_data=self.plugin_data)
+
+        for snippet in ("attachCompatibilityForTest()", "RegistrationMode.COMPATIBILITY_ONLY"):
+            res = run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    toolCall={"id": "tb-1", "name": "edit_file", "args": {"Path": str(svc), "Replacement": snippet}},
+                ),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(res["decision"], "force_ask", f"Expected force_ask for: {snippet}")
+            self.assertIn("TEST-BYPASS GUARD", res["reason"])
+
+        for skip_snippet in ('@Disabled', '@Ignore', '@unittest.skip("temp")', '@pytest.mark.skip(reason="x")', 'it.skip("x", () => {})'):
+            res = run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    toolCall={"id": "ts-1", "name": "edit_file", "args": {"Path": str(test_file), "Replacement": skip_snippet}},
+                ),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(res["decision"], "force_ask", f"Expected force_ask for: {skip_snippet}")
+            self.assertIn("UNCONDITIONAL_TEST_SKIP", res["reason"])
+
+        for cond_skip in ('@unittest.skipIf(True, "ok")', '@unittest.skipUnless(False, "ok")', '@pytest.mark.skipif(True, reason="ok")'):
+            res = run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    toolCall={"id": "tc-1", "name": "edit_file", "args": {"Path": str(test_file), "Replacement": cond_skip}},
+                ),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(res["decision"], "allow", f"Conditional skip must remain allowed: {cond_skip}")
+
+        # Editing an existing test file surfaces MODIFIED_EXISTING_TESTS on next PreInvocation
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "ed-tst", "name": "edit_file", "args": {"Path": str(test_file)}}), plugin_data=self.plugin_data)
+        inv = run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Continue."), plugin_data=self.plugin_data)
+        self.assertIn("MODIFIED_EXISTING_TESTS(1)", inv["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_build_only_vs_test_suite_and_unverified_packaging_guard(self) -> None:
+        self.init_git_repo()
+        app = self.workspace / "app.py"
+        app.write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.workspace), check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.workspace), check=True, capture_output=True)
+
+        run_hook(
+            self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Ensure 1:1 exact parity with zero omissions."),
+            plugin_data=self.plugin_data,
+        )
+        app.write_text("x = 2\n", encoding="utf-8")
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "ed-app", "name": "edit_file", "args": {"Path": str(app)}}), plugin_data=self.plugin_data)
+
+        # build_only (including test commands with skip flags) must NOT clear strict verification
+        for build_cmd in ("./gradlew compileJava", "mypy .", "./gradlew test -x test", "mvn test -DskipTests"):
+            run_hook(
+                self.base_payload("PostToolUse", toolCall={"id": f"bo-{build_cmd[:6]}", "name": "run_command", "args": {"CommandLine": build_cmd}}),
+                plugin_data=self.plugin_data,
+            )
+            self.append_transcript({"step_index": 70, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "완료했습니다."})
+            stop_bo = run_hook(
+                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(stop_bo["decision"], "continue", f"build_only must not clear strict lock: {build_cmd}")
+            self.assertIn("BUILD-ONLY-VERIFICATION STOP BLOCK", stop_bo["reason"])
+
+        # Packaging commands while unverified -> force_ask
+        for pkg_cmd in (
+            "pyinstaller app.spec",
+            "jpackage --name app",
+            "docker build .",
+            "npm publish",
+            "powershell packaging/build_single_exe.ps1",
+        ):
+            res_pkg = run_hook(
+                self.base_payload("PreToolUse", toolCall={"id": f"pkg-{pkg_cmd[:5]}", "name": "run_command", "args": {"CommandLine": pkg_cmd}}),
+                plugin_data=self.plugin_data,
+            )
+            self.assertEqual(res_pkg["decision"], "force_ask", f"Expected force_ask for packaging: {pkg_cmd}")
+            self.assertIn("UNVERIFIED-PACKAGING GUARD", res_pkg["reason"])
+
+        # Passing test_suite clears both Stop block and packaging guard!
+        run_hook(
+            self.base_payload("PostToolUse", toolCall={"id": "ts-ok", "name": "run_command", "args": {"CommandLine": "python -m unittest discover -s . -v"}}),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False), plugin_data=self.plugin_data)["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload("PreToolUse", toolCall={"id": "pkg-ok", "name": "run_command", "args": {"CommandLine": "jpackage --name app"}}),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "allow",
+        )
+
+        # Without strict lock, build_only is permitted to clear standard edits
+        non_strict_data = self.base / "plugin_data_non_strict"
+        non_strict_data.mkdir()
+        run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Refactor helper."), plugin_data=non_strict_data)
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "ns-ed", "name": "edit_file", "args": {"Path": str(app)}}), plugin_data=non_strict_data)
+        run_hook(self.base_payload("PostToolUse", toolCall={"id": "ns-bo", "name": "run_command", "args": {"CommandLine": "./gradlew compileJava"}}), plugin_data=non_strict_data)
+        self.assertEqual(
+            run_hook(self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False), plugin_data=non_strict_data)["decision"],
+            "allow",
+        )
+
+    def test_churn_alert_and_schema_v5_migration(self) -> None:
+        import sqlite3
+
+        state_dir = self.plugin_data / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        db_path = state_dir / "enforcer_state.sqlite3"
+        v5_state = {
+            "schemaVersion": 5,
+            "conversationId": self.conv_id,
+            "authMode": "DEFAULT",
+            "contextEpoch": 1,
+            "lastCheckpointStep": -1,
+            "lastTranscriptSize": 0,
+            "readReceipts": {},
+            "seq": 3,
+            "lastCodeEditSeq": 0,
+            "lastCodeVerifySeq": 0,
+            "lastCodeVerifyFailedSeq": 0,
+            "lastVerifiedRevision": "",
+            "lastVerifiedRevisionComplete": False,
+            "pendingShellPreRevisions": {},
+            "unsignedCommitsByRepo": {},
+            "incompleteAuditReports": {},
+            "readOnlyViolation": "",
+            "lockedDirectives": [],
+            "verificationEvidence": [],
+        }
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_state (conversation_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, state_json TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_state (conversation_id, schema_version, state_json) VALUES (?, ?, ?)",
+            (self.conv_id, 5, json.dumps(v5_state)),
+        )
+        conn.commit()
+        conn.close()
+
+        # Migrates cleanly v5 -> v6 on first hook invocation
+        run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Continue work."), plugin_data=self.plugin_data)
+        conn = sqlite3.connect(str(db_path))
+        ver = conn.execute("SELECT schema_version FROM conversation_state WHERE conversation_id = ?", (self.conv_id,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(ver, 6)
+
+        # 6x rereads + 3x failed verifies + 3x fixer subagents -> CHURN_ALERT
+        big = self.workspace / "big.py"
+        big.write_text("x = 1\n", encoding="utf-8")
+        for i in range(6):
+            run_hook(self.base_payload("PostToolUse", toolCall={"id": f"rd-{i}", "name": "read_file", "args": {"Path": str(big)}}), plugin_data=self.plugin_data)
+        for i in range(3):
+            run_hook(
+                self.base_payload("PostToolUse", toolCall={"id": f"vf-{i}", "name": "run_command", "args": {"CommandLine": "python -m unittest"}}, error="exit status 1"),
+                plugin_data=self.plugin_data,
+            )
+            run_hook(
+                self.base_payload("PostToolUse", toolCall={"id": f"fx-{i}", "name": "invoke_subagent", "args": {"TypeName": "self", "Role": f"Compile Fixer {i}", "Prompt": "Fix failure"}}),
+                plugin_data=self.plugin_data,
+            )
+
+        inv = run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Continue."), plugin_data=self.plugin_data)
+        msg = inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("CHURN_ALERT(", msg)
+        self.assertIn("rereads=big.py:6x", msg)
+        self.assertIn("failed_verifies=3", msg)
+        self.assertIn("fixer_subagents=3", msg)
+
+        # CHECKPOINT clears fileReadCountsInEpoch
+        self.append_transcript({"step_index": 99, "source": "SYSTEM", "type": "CHECKPOINT", "content": "Summary"})
+        inv2 = run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Continue."), plugin_data=self.plugin_data)
+        msg2 = inv2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("rereads=", msg2)
+        self.assertIn("failed_verifies=3", msg2)
 
 
 if __name__ == "__main__":

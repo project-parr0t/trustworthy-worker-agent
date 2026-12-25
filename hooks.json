@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
+        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|invoke_subagent|manage_subagents|manage_task",
         "hooks": [
           {
             "type": "command",
@@ -29,7 +29,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command",
+        "matcher": "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|manage_subagents|manage_task",
         "hooks": [
           {
             "type": "command",

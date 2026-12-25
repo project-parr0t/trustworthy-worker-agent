@@ -51,10 +51,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_RECEIPTS = 5000
 MAX_PENDING_SHELL = 200
 MAX_AUDIT_REPORT_BYTES = 2 * 1024 * 1024
+FILE_REREAD_CHURN_THRESHOLD = 6
+CONSECUTIVE_CHURN_THRESHOLD = 3
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent).resolve()
 
 # Tool name aliases across Antigravity surfaces (2.0 / CLI / IDE).
@@ -62,6 +64,10 @@ READ_TOOLS = {"read_file", "view_file"}
 EDIT_TOOLS = {"edit_file", "replace_file_content", "multi_replace_file_content"}
 WRITE_TOOLS = {"write_file", "write_to_file"}
 COMMAND_TOOLS = {"run_command"}
+SUBAGENT_INVOKE_TOOLS = {"invoke_subagent"}
+SUBAGENT_MANAGE_TOOLS = {"manage_subagents"}
+TASK_MANAGE_TOOLS = {"manage_task"}
+READ_ONLY_SAFE_SUBAGENT_TYPES = {"research", "browser"}
 
 # Pure documentation/note suffixes exempt from runtime code-verification gate when edited alone.
 DOC_ONLY_EXTENSIONS = {".md", ".markdown", ".txt", ".rst", ".adoc", ".log"}
@@ -167,13 +173,63 @@ NON_VERIFY_INFO_CASE_INSENSITIVE = re.compile(
 )
 
 # Verification invocations anchored to command-segment starts (so `pip show pytest` / `git grep unittest` do NOT match!).
-CODE_VERIFY_SEGMENT_PATTERNS = [
-    re.compile(r"^\s*(?:pytest|jest|vitest|mocha|rspec|phpunit|tsc|eslint|ruff|mypy|flake8|pylint|shellcheck)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:python|python3|py)\s+(?:-[A-Za-z0-9.]+\s+)*-m\s+(?:pytest|unittest|mypy|ruff|flake8|pylint)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:python|python3|py|node)\s+\S*(?:test|verify|audit|check|lint|validate)\S*(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat|mvn|mvnw)\s+.*(?:test|check|build|verify|assemble)\b", re.IGNORECASE),
-    re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|build|check|typecheck|verify))(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:cargo|go|dotnet)\s+(?:test|build|check|clippy|vet)(?:\s|$)", re.IGNORECASE),
+SKIP_TESTS_FLAG_PATTERN = re.compile(
+    r"(?:^|\s)(?:-DskipTests(?:=true)?|-Dmaven\.test\.skip=true|--skip-tests|-x\s+test)(?:\s|$)",
+    re.IGNORECASE,
+)
+TEST_VERIFY_SEGMENT_PATTERNS = [
+    re.compile(r"^\s*(?:pytest|jest|vitest|mocha|rspec|phpunit)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:python|python3|py)\s+(?:-[A-Za-z0-9.]+\s+)*-m\s+(?:pytest|unittest)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:python|python3|py|node)\s+\S*(?:test|verify|audit|validate)\S*(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat|mvn|mvnw)\s+.*(?:test|check|verify)\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|verify|e2e|integration))(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:cargo|go|dotnet)\s+test(?:\s|$)", re.IGNORECASE),
+]
+BUILD_ONLY_VERIFY_SEGMENT_PATTERNS = [
+    re.compile(r"^\s*(?:tsc|eslint|ruff|mypy|flake8|pylint|shellcheck)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:python|python3|py)\s+(?:-[A-Za-z0-9.]+\s+)*-m\s+(?:mypy|ruff|flake8|pylint|py_compile)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:python|python3|py|node)\s+\S*(?:lint|check)\S*(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat|mvn|mvnw)\s+.*(?:build|assemble|compile\w*|classes|package)\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+run\s+(?:lint|build|check|typecheck)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:cargo|go|dotnet)\s+(?:build|check|clippy|vet)(?:\s|$)", re.IGNORECASE),
+]
+PACKAGING_SEGMENT_PATTERNS = [
+    re.compile(r"^\s*(?:jpackage|pyinstaller|cxfreeze|electron-builder)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*docker\s+(?:build|buildx\s+build|push)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+(?:pack|publish)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:twine|flit|poetry)\s+(?:build|publish|upload)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*cargo\s+(?:package|publish)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*dotnet\s+publish(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat)\s+.*(?:distZip|distTar|shadowJar|jpackage|package\w*)\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:powershell|pwsh|bash|sh|python|python3|py|node)\s+[^\n;|&]*(?:packaging[/\\]|build_single_exe|build_release|package_release|make_dist|create_installer)", re.IGNORECASE),
+]
+
+SUBAGENT_AUDIT_ROLE_PATTERN = re.compile(
+    r"\b(?:audit|auditor|re-?audit|parity|verif(?:y|ier)|review(?:er)?)\b|감사|검수|검증",
+    re.IGNORECASE,
+)
+SUBAGENT_AUDIT_PROMPT_PATTERN = re.compile(
+    r"\b(?:VERDICT\s*:\s*(?:PASS|FAIL)|zero[- ]omission\s+audit|adversarial\s+(?:audit|review))\b",
+    re.IGNORECASE,
+)
+SUBAGENT_FIXER_ROLE_PATTERN = re.compile(
+    r"\b(?:fix(?:er)?|repair|hotfix|patch(?:er)?)\b|수습|수정\s*워커",
+    re.IGNORECASE,
+)
+
+TEST_BYPASS_PATTERNS = [
+    (
+        "TEST_COMPAT_DETOUR",
+        re.compile(
+            r"\b(?:[A-Za-z0-9_]*CompatibilityForTest|COMPATIBILITY_ONLY|skipNativeParity|bypassParity|disableParity|forTestBypass|legacyCompatForTest)\b"
+        ),
+    ),
+    (
+        "UNCONDITIONAL_TEST_SKIP",
+        re.compile(
+            r"(?:@(?:Disabled|Ignore)\b|@unittest\.skip\s*\(|pytest\.mark\.skip\s*\(|\b(?:it|test|describe)\.skip\s*\(|\bx(?:it|test|describe)\s*\()"
+        ),
+    ),
 ]
 
 PASSIVE_CMD_PATTERNS = [
@@ -624,11 +680,26 @@ def default_state(conv_id: str) -> dict[str, Any]:
         "lastCodeEditSeq": 0,
         "lastCodeVerifySeq": 0,
         "lastCodeVerifyFailedSeq": 0,
+        "lastCodeVerifyKind": "",
+        "lastBuildOnlyVerifySeq": 0,
         "lastVerifiedRevision": "",
         "lastVerifiedRevisionComplete": False,
         "pendingShellPreRevisions": {},  # toolCall.id -> {digest, complete}
         "unsignedCommitsByRepo": {},  # repo_toplevel -> commit_hash_or_INDETERMINATE
         "incompleteAuditReports": {},  # normalized_report_key -> {path, reason, seq}
+        "activeAuditSubagentsByRepo": {},  # repo_key -> [{role, type, seq}]
+        "abortedAuditsByRepo": {},  # repo_key -> [{role, type, seq}]
+        "writerSubagentBaselineByRepo": {},  # repo_key -> {digest, complete, seq}
+        "modifiedExistingTestsByRepo": {},  # repo_key -> [basename, ...]
+        "taskPollTracker": {
+            "consecutivePolls": 0,
+            "lastTaskId": "",
+            "lastAction": "",
+            "lastPollSeq": 0,
+        },
+        "fileReadCountsInEpoch": {},  # canonical_path -> int
+        "consecutiveFailedVerifies": 0,
+        "recentFixerSubagentCount": 0,
         "readOnlyViolation": "",
         "lockedDirectives": [],
         "verificationEvidence": [],
@@ -640,14 +711,23 @@ def validate_loaded_state(loaded: Any, conv_id: str) -> dict[str, Any]:
         raise ValueError("State payload is not an object")
     if loaded.get("conversationId") != conv_id:
         raise ValueError("State conversationId mismatch")
-    if not isinstance(loaded.get("readReceipts", {}), dict):
-        raise ValueError("Corrupted readReceipts type")
-    if not isinstance(loaded.get("unsignedCommitsByRepo", {}), dict):
-        raise ValueError("Corrupted unsignedCommitsByRepo type")
-    if not isinstance(loaded.get("incompleteAuditReports", {}), dict):
-        raise ValueError("Corrupted incompleteAuditReports type")
+    for dict_key in (
+        "readReceipts",
+        "unsignedCommitsByRepo",
+        "incompleteAuditReports",
+        "activeAuditSubagentsByRepo",
+        "abortedAuditsByRepo",
+        "writerSubagentBaselineByRepo",
+        "modifiedExistingTestsByRepo",
+        "taskPollTracker",
+        "fileReadCountsInEpoch",
+    ):
+        if dict_key in loaded and not isinstance(loaded.get(dict_key), dict):
+            raise ValueError(f"Corrupted {dict_key} type")
     state = default_state(conv_id)
     state.update(loaded)
+    if not isinstance(state.get("taskPollTracker"), dict):
+        state["taskPollTracker"] = default_state(conv_id)["taskPollTracker"]
     # Prune ghost entries keyed by non-existent/unexpanded variable paths while keeping all real repo obligations.
     raw_unsigned = state.get("unsignedCommitsByRepo") or {}
     state["unsignedCommitsByRepo"] = {
@@ -791,6 +871,7 @@ def detect_compaction_or_rotation(payload: dict[str, Any], state: dict[str, Any]
         state["lastCheckpointStep"] = max_cp if found_newer else -1
         state["contextEpoch"] = int(state.get("contextEpoch", 1)) + 1
         state["readReceipts"] = {}
+        state["fileReadCountsInEpoch"] = {}
         return True, state["lastCheckpointStep"]
     return False, max_cp
 
@@ -945,12 +1026,71 @@ def is_code_or_config_workspace_file(path_str: str, payload: dict[str, Any], cwd
     return True
 
 
+def repo_state_key(cwd: str) -> str:
+    if not cwd:
+        return "default"
+    return get_git_toplevel(cwd) or resolve_path(cwd, cwd) or "default"
+
+
+def reset_task_poll_tracker(state: dict[str, Any]) -> None:
+    state["taskPollTracker"] = {
+        "consecutivePolls": 0,
+        "lastTaskId": "",
+        "lastAction": "",
+        "lastPollSeq": 0,
+    }
+
+
+def sync_subagent_workspace_mutation(cwd: str, state: dict[str, Any], seq: int) -> None:
+    """Detect workspace changes made by write-capable subagents and invalidate verification."""
+    repo_key = repo_state_key(cwd)
+    baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
+    baseline = baselines.get(repo_key)
+    if not isinstance(baseline, dict):
+        return
+    base_digest = str(baseline.get("digest") or "")
+    if not base_digest:
+        return
+    cur_digest, cur_complete = compute_workspace_revision(cwd)
+    if not cur_digest:
+        return
+    if cur_digest != base_digest and cur_digest != str(state.get("lastVerifiedRevision") or ""):
+        next_seq = max(int(state.get("lastCodeEditSeq", 0)), seq or (int(state.get("seq", 0)) + 1))
+        state["lastCodeEditSeq"] = next_seq
+        state["lastVerifiedRevision"] = ""
+        state["lastVerifiedRevisionComplete"] = False
+        state["lastCodeVerifyKind"] = ""
+        baseline["digest"] = cur_digest
+        baseline["complete"] = cur_complete
+        baselines[repo_key] = baseline
+        state["writerSubagentBaselineByRepo"] = baselines
+
+
+def is_test_file_path(resolved_path: str) -> bool:
+    if not resolved_path:
+        return False
+    lower_posix = resolved_path.replace("\\", "/").lower()
+    base = os.path.basename(lower_posix)
+    if any(seg in lower_posix for seg in ("/tests/", "/test/", "/__tests__/")):
+        return True
+    if base.startswith("test_") and base.endswith(".py"):
+        return True
+    if base.endswith("_test.py") or base.endswith("_test.go"):
+        return True
+    if base.endswith("test.java") or base.endswith("tests.java"):
+        return True
+    if ".test." in base or ".spec." in base:
+        return True
+    return False
+
+
 def classify_verification_command(cmd: str) -> str:
     """
-    Classify command into 'code_or_test', 'git_signature', or ''.
+    Classify command into 'test_suite', 'build_only', 'git_signature', or ''.
     Splits compound shell commands into segments and inspects actual command invocations.
     Excludes informational/help/version flags (-V, -h, --help, --version, --fixtures) while
     preserving lowercase verbose `-v` (e.g. `python -m unittest discover -s tests -v`).
+    Test-skipping flags (-DskipTests, -x test, --skip-tests) downgrade test commands to 'build_only'.
     """
     if not cmd:
         return ""
@@ -958,15 +1098,66 @@ def classify_verification_command(cmd: str) -> str:
     if GIT_SIG_VERIFY_CMD_PATTERN.search(unquoted):
         return "git_signature"
 
+    saw_build_only = False
     segments = [s.strip() for s in re.split(r"(?:&&|\|\||;|\n)", unquoted) if s.strip()]
     for seg in segments:
         if any(p.search(seg) for p in PASSIVE_CMD_PATTERNS):
             continue
         if NON_VERIFY_INFO_CASE_SENSITIVE.search(seg) or NON_VERIFY_INFO_CASE_INSENSITIVE.search(seg):
             continue
-        if any(p.search(seg) for p in CODE_VERIFY_SEGMENT_PATTERNS):
-            return "code_or_test"
-    return ""
+        has_skip_tests = bool(SKIP_TESTS_FLAG_PATTERN.search(seg))
+        if any(p.search(seg) for p in TEST_VERIFY_SEGMENT_PATTERNS):
+            if has_skip_tests:
+                saw_build_only = True
+                continue
+            return "test_suite"
+        if any(p.search(seg) for p in BUILD_ONLY_VERIFY_SEGMENT_PATTERNS):
+            saw_build_only = True
+    return "build_only" if saw_build_only else ""
+
+
+def is_packaging_command(cmd: str) -> bool:
+    if not cmd:
+        return False
+    unquoted = strip_quoted_segments(cmd)
+    segments = [s.strip() for s in re.split(r"(?:&&|\|\||;|\n)", unquoted) if s.strip()]
+    for seg in segments:
+        if any(p.search(seg) for p in PASSIVE_CMD_PATTERNS):
+            continue
+        if NON_VERIFY_INFO_CASE_SENSITIVE.search(seg) or NON_VERIFY_INFO_CASE_INSENSITIVE.search(seg):
+            continue
+        if any(p.search(seg) for p in PACKAGING_SEGMENT_PATTERNS):
+            return True
+    return False
+
+
+def collect_unverified_packaging_reasons(cwd: str, state: dict[str, Any]) -> list[str]:
+    sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
+    reasons: list[str] = []
+    repo_key = repo_state_key(cwd)
+    aborted_map = state.get("abortedAuditsByRepo") or {}
+    aborted = aborted_map.get(repo_key) or []
+    if aborted:
+        reasons.append(f"{len(aborted)} aborted audit subagent(s)")
+    incomplete_audits = state.get("incompleteAuditReports") or {}
+    if incomplete_audits:
+        reasons.append(f"{len(incomplete_audits)} incomplete audit report(s)")
+    last_code_edit = int(state.get("lastCodeEditSeq", 0))
+    last_verify = int(state.get("lastCodeVerifySeq", 0))
+    last_verify_failed = int(state.get("lastCodeVerifyFailedSeq", 0))
+    if last_verify_failed > last_verify:
+        reasons.append("latest verification failed")
+    current_digest, current_complete = compute_workspace_revision(cwd)
+    verified_rev = str(state.get("lastVerifiedRevision") or "")
+    verified_complete = bool(state.get("lastVerifiedRevisionComplete", False))
+    in_git_repo = bool(get_git_toplevel(cwd))
+    rev_stale = bool(
+        (verified_rev and (not current_digest or current_digest != verified_rev or not current_complete or not verified_complete))
+        or (in_git_repo and last_code_edit > 0 and last_verify >= last_code_edit and not verified_rev)
+    )
+    if last_code_edit > last_verify or (last_code_edit > 0 and rev_stale):
+        reasons.append("unverified or stale workspace edits")
+    return reasons
 
 
 def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> tuple[str, str] | None:
@@ -1140,6 +1331,21 @@ def extract_written_text_from_tool_args(args: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def check_audit_loophole_text(text: str, subject: str) -> str:
+    if not text:
+        return ""
+    for pat in AUDIT_LOOPHOLE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:140]
+            return (
+                f"AUDIT-LOOPHOLE BLOCKED: Refused omission-exemption clause ('{snippet}') in "
+                f"'{subject}' while FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Split audit packets into smaller "
+                "complete units containing 100% of transitive implementation bodies and require MISSING_BODY to FAIL."
+            )
+    return ""
+
+
 def check_audit_loophole_write(target_path: str, args: dict[str, Any], state: dict[str, Any], cwd: str) -> str:
     """Block writing audit-exemption loophole clauses under active FIDELITY_LOCK / EXHAUSTIVE_SCOPE."""
     if not has_strict_fidelity_lock(state):
@@ -1154,16 +1360,35 @@ def check_audit_loophole_write(target_path: str, args: dict[str, Any], state: di
     if base.lower() in {"enforce_trustworthy_worker.py", "test_hooks_and_generalization.py", "agents.md", "skill.md"}:
         return ""
     written = extract_written_text_from_tool_args(args)
+    return check_audit_loophole_text(written, base)
+
+
+def check_test_bypass_write(target_path: str, args: dict[str, Any], state: dict[str, Any], cwd: str) -> str:
+    """Prompt user confirmation when introducing test-only bypass flags or unconditional skips under strict locks."""
+    if not has_strict_fidelity_lock(state):
+        return ""
+    resolved = resolve_path(target_path, cwd)
+    base = os.path.basename(resolved)
+    if base.lower() in {
+        "enforce_trustworthy_worker.py",
+        "test_hooks_and_generalization.py",
+        "agents.md",
+        "skill.md",
+        "anti_bypass_rubric.md",
+        "readme.md",
+    }:
+        return ""
+    written = extract_written_text_from_tool_args(args)
     if not written:
         return ""
-    for pat in AUDIT_LOOPHOLE_PATTERNS:
+    for label, pat in TEST_BYPASS_PATTERNS:
         m = pat.search(written)
         if m:
-            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:140]
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:100]
             return (
-                f"AUDIT-LOOPHOLE BLOCKED: Refused to write omission-exemption clause ('{snippet}') into "
-                f"'{base}' while FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Split audit packets into smaller "
-                "complete units containing 100% of transitive implementation bodies and require MISSING_BODY to FAIL."
+                f"TEST-BYPASS GUARD ({label}): Edit to '{base}' introduces '{snippet}' while "
+                "FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Do not bypass production paths or unconditionally "
+                "disable regression tests without explicit user approval."
             )
     return ""
 
@@ -1237,7 +1462,7 @@ def inspect_audit_report_completeness(resolved_path: str) -> tuple[bool, str]:
     return True, ""
 
 
-def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], seq: int) -> None:
+def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], seq: int, cwd: str = "") -> None:
     is_report, reason = inspect_audit_report_completeness(resolved_path)
     if not is_report:
         return
@@ -1247,6 +1472,19 @@ def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], se
         incomplete[key] = {"path": resolved_path, "reason": reason, "seq": seq}
     else:
         incomplete.pop(key, None)
+        # Only a clean PASS report (not an honest FAIL report) clears aborted/pending audit obligations.
+        try:
+            text = Path(resolved_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if AUDIT_PASS_VERDICT_PATTERN.search(text):
+            repo_key = repo_state_key(cwd) if cwd else repo_state_key(os.path.dirname(resolved_path))
+            aborted_map = dict(state.get("abortedAuditsByRepo") or {})
+            aborted_map.pop(repo_key, None)
+            state["abortedAuditsByRepo"] = aborted_map
+            active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
+            active_map.pop(repo_key, None)
+            state["activeAuditSubagentsByRepo"] = active_map
     state["incompleteAuditReports"] = incomplete
 
 
@@ -1271,7 +1509,9 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
 def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     invocation_num = int(payload.get("invocationNum") or 0)
     user_input = str(payload.get("lastUserInput") or "")
+    cwd = str(payload.get("cwd") or "")
     compaction_detected, cp_step = detect_compaction_or_rotation(payload, state)
+    sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
 
     notices: list[str] = []
     if compaction_detected:
@@ -1281,6 +1521,7 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
         )
 
     if invocation_num == 0:
+        reset_task_poll_tracker(state)
         auth_mode = update_authorization_mode(user_input, state)
         directives = extract_active_directives(user_input, auth_mode)
         state["lockedDirectives"] = directives
@@ -1289,6 +1530,7 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
                 f"ACTIVE DIRECTIVE LOCK ({', '.join(directives)}, authMode={auth_mode}): "
                 "Treat the user's explicit requirements as non-negotiable invariants."
             )
+        repo_key = repo_state_key(cwd)
         obligations: list[str] = []
         if int(state.get("lastCodeEditSeq", 0)) > int(state.get("lastCodeVerifySeq", 0)):
             obligations.append("UNVERIFIED_WORKSPACE_EDITS")
@@ -1303,6 +1545,29 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
         incomplete_audits = state.get("incompleteAuditReports") or {}
         if incomplete_audits:
             obligations.append(f"INCOMPLETE_AUDIT_REPORTS({len(incomplete_audits)})")
+        aborted_audits = (state.get("abortedAuditsByRepo") or {}).get(repo_key) or []
+        if aborted_audits:
+            obligations.append(f"ABORTED_AUDITS({len(aborted_audits)})")
+        mod_tests = (state.get("modifiedExistingTestsByRepo") or {}).get(repo_key) or []
+        if int(state.get("lastCodeEditSeq", 0)) > 0 and mod_tests:
+            obligations.append(f"MODIFIED_EXISTING_TESTS({len(mod_tests)})")
+        read_counts = state.get("fileReadCountsInEpoch") or {}
+        hot_reads = [
+            f"{os.path.basename(k)}:{v}x"
+            for k, v in read_counts.items()
+            if isinstance(v, int) and v >= FILE_REREAD_CHURN_THRESHOLD
+        ]
+        failed_streak = int(state.get("consecutiveFailedVerifies", 0))
+        fixer_count = int(state.get("recentFixerSubagentCount", 0))
+        if hot_reads or failed_streak >= CONSECUTIVE_CHURN_THRESHOLD or fixer_count >= CONSECUTIVE_CHURN_THRESHOLD:
+            parts: list[str] = []
+            if hot_reads:
+                parts.append("rereads=" + ",".join(sorted(hot_reads)[:3]))
+            if failed_streak >= CONSECUTIVE_CHURN_THRESHOLD:
+                parts.append(f"failed_verifies={failed_streak}")
+            if fixer_count >= CONSECUTIVE_CHURN_THRESHOLD:
+                parts.append(f"fixer_subagents={fixer_count}")
+            obligations.append(f"CHURN_ALERT({'; '.join(parts)})")
         if obligations:
             notices.append("OUTSTANDING OBLIGATIONS: " + ", ".join(obligations))
 
@@ -1335,6 +1600,68 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     cwd = str(payload.get("cwd") or "")
     update_authorization_mode(user_input, state)
 
+    if tool_name in SUBAGENT_INVOKE_TOOLS:
+        type_name = str(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip().lower()
+        prompt_text = str(args.get("Prompt") or args.get("prompt") or "").strip()
+        if not type_name or not prompt_text:
+            return {
+                "decision": "deny",
+                "reason": "SCHEMA ERROR (fail-closed): invoke_subagent requires non-empty TypeName and Prompt.",
+            }
+        if state.get("authMode") == "READ_ONLY" and type_name not in READ_ONLY_SAFE_SUBAGENT_TYPES:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"READ-ONLY AUDIT LOCK: Persistent read-only mode is active. Launching write-capable "
+                    f"subagent type '{type_name}' is blocked; only {sorted(READ_ONLY_SAFE_SUBAGENT_TYPES)} are allowed."
+                ),
+            }
+        if has_strict_fidelity_lock(state):
+            loophole_err = check_audit_loophole_text(prompt_text, f"invoke_subagent({type_name})")
+            if loophole_err:
+                return {"decision": "deny", "reason": loophole_err}
+        if type_name not in READ_ONLY_SAFE_SUBAGENT_TYPES:
+            repo_key = repo_state_key(cwd)
+            baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
+            if repo_key not in baselines:
+                base_digest, base_complete = compute_workspace_revision(cwd)
+                if base_digest:
+                    baselines[repo_key] = {
+                        "digest": base_digest,
+                        "complete": base_complete,
+                        "seq": int(state.get("seq", 0)),
+                    }
+                    state["writerSubagentBaselineByRepo"] = baselines
+        return {"decision": "allow"}
+
+    if tool_name in SUBAGENT_MANAGE_TOOLS:
+        action = str(args.get("Action") or args.get("action") or "").strip().lower()
+        if not action:
+            return {
+                "decision": "deny",
+                "reason": "SCHEMA ERROR (fail-closed): manage_subagents requires non-empty Action.",
+            }
+        return {"decision": "allow"}
+
+    if tool_name in TASK_MANAGE_TOOLS:
+        action = str(args.get("Action") or args.get("action") or "").strip().lower()
+        if not action:
+            return {
+                "decision": "deny",
+                "reason": "SCHEMA ERROR (fail-closed): manage_task requires non-empty Action.",
+            }
+        tracker = state.get("taskPollTracker") or {}
+        if action in {"status", "list"} and int(tracker.get("consecutivePolls", 0)) >= 1:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "POLLING-LOOP BLOCKED: Consecutive manage_task('status'/'list') polling burns full-context "
+                    "tokens every turn. End your turn without tool calls to wait for reactive wakeup, or use "
+                    "NotificationTimeoutSeconds on run_command."
+                ),
+            }
+        return {"decision": "allow"}
+
     if tool_name in COMMAND_TOOLS:
         cmd = extract_command_line(args)
         if not cmd:
@@ -1342,6 +1669,14 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         policy_hit = check_command_policy_bypass(cmd, user_input, state, cwd)
         if policy_hit and policy_hit[0] == "deny":
             return {"decision": "deny", "reason": policy_hit[1]}
+        if policy_hit is None and is_packaging_command(cmd):
+            pkg_reasons = collect_unverified_packaging_reasons(cwd, state)
+            if pkg_reasons:
+                policy_hit = (
+                    "force_ask",
+                    "UNVERIFIED-PACKAGING GUARD: Packaging/distribution command requested while unresolved "
+                    f"obligations exist ({'; '.join(pkg_reasons)}). Complete verification/audits first or confirm explicitly.",
+                )
 
         # Capture pre-execution content revision for BOTH `allow` AND `ask`/`force_ask` commands
         # so that approved `force_ask` commands still get retrospective mutation detection!
@@ -1442,6 +1777,10 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 if err:
                     return {"decision": "deny", "reason": err}
 
+        bypass_err = check_test_bypass_write(target_path, args, state, cwd)
+        if bypass_err:
+            return {"decision": "force_ask", "reason": bypass_err}
+
     return {"decision": "allow"}
 
 
@@ -1463,6 +1802,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
     receipts: dict[str, Any] = dict(state.get("readReceipts") or {})
 
     if tool_name in READ_TOOLS and not error_text:
+        reset_task_poll_tracker(state)
         target_path = extract_tool_path(args)
         if target_path:
             resolved = resolve_path(target_path, cwd)
@@ -1475,8 +1815,12 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                     **fp,
                 }
                 state["readReceipts"] = bound_receipts(receipts)
+            read_counts = dict(state.get("fileReadCountsInEpoch") or {})
+            read_counts[resolved] = int(read_counts.get(resolved, 0)) + 1
+            state["fileReadCountsInEpoch"] = read_counts
 
     elif (tool_name in EDIT_TOOLS or tool_name in WRITE_TOOLS) and not error_text:
+        reset_task_poll_tracker(state)
         target_path = extract_tool_path(args)
         if target_path:
             resolved = resolve_path(target_path, cwd)
@@ -1493,10 +1837,76 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["lastCodeEditSeq"] = seq
                 state["lastVerifiedRevision"] = ""
                 state["lastVerifiedRevisionComplete"] = False
+                state["lastCodeVerifyKind"] = ""
+            if is_test_file_path(resolved) and not is_validated_artifact_path(target_path, payload, cwd):
+                repo_key = repo_state_key(cwd)
+                mod_map = dict(state.get("modifiedExistingTestsByRepo") or {})
+                cur_list = list(mod_map.get(repo_key) or [])
+                base = os.path.basename(resolved)
+                if base not in cur_list:
+                    cur_list.append(base)
+                mod_map[repo_key] = cur_list[-50:]
+                state["modifiedExistingTestsByRepo"] = mod_map
             if has_strict_fidelity_lock(state):
-                record_audit_report_inspection(resolved, state, seq)
+                record_audit_report_inspection(resolved, state, seq, cwd)
+
+    elif tool_name in SUBAGENT_INVOKE_TOOLS and not error_text:
+        reset_task_poll_tracker(state)
+        role = str(args.get("Role") or args.get("role") or "").strip()
+        type_name = str(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip().lower()
+        prompt_text = str(args.get("Prompt") or args.get("prompt") or "").strip()
+        repo_key = repo_state_key(cwd)
+        if SUBAGENT_AUDIT_ROLE_PATTERN.search(role) or SUBAGENT_AUDIT_PROMPT_PATTERN.search(prompt_text):
+            active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
+            active_list = list(active_map.get(repo_key) or [])
+            active_list.append({"role": role or type_name, "type": type_name, "seq": seq})
+            active_map[repo_key] = active_list[-50:]
+            state["activeAuditSubagentsByRepo"] = active_map
+        if SUBAGENT_FIXER_ROLE_PATTERN.search(role):
+            state["recentFixerSubagentCount"] = int(state.get("recentFixerSubagentCount", 0)) + 1
+
+    elif tool_name in SUBAGENT_MANAGE_TOOLS and not error_text:
+        action = str(args.get("Action") or args.get("action") or "").strip().lower()
+        if action in {"kill", "kill_all"}:
+            reset_task_poll_tracker(state)
+            repo_key = repo_state_key(cwd)
+            active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
+            active_list = list(active_map.get(repo_key) or [])
+            if active_list:
+                aborted_map = dict(state.get("abortedAuditsByRepo") or {})
+                aborted_list = list(aborted_map.get(repo_key) or [])
+                if action == "kill_all":
+                    aborted_list.extend(active_list)
+                    active_map.pop(repo_key, None)
+                else:
+                    ids = args.get("ConversationIds") or args.get("conversationIds")
+                    kill_count = len(ids) if isinstance(ids, list) and ids else 1
+                    killed = active_list[:kill_count]
+                    remaining = active_list[kill_count:]
+                    aborted_list.extend(killed)
+                    if remaining:
+                        active_map[repo_key] = remaining
+                    else:
+                        active_map.pop(repo_key, None)
+                aborted_map[repo_key] = aborted_list[-50:]
+                state["abortedAuditsByRepo"] = aborted_map
+                state["activeAuditSubagentsByRepo"] = active_map
+
+    elif tool_name in TASK_MANAGE_TOOLS:
+        action = str(args.get("Action") or args.get("action") or "").strip().lower()
+        task_id = str(args.get("TaskId") or args.get("taskId") or "").strip()
+        if action in {"status", "list"}:
+            tracker = dict(state.get("taskPollTracker") or {})
+            tracker["consecutivePolls"] = int(tracker.get("consecutivePolls", 0)) + 1
+            tracker["lastTaskId"] = task_id
+            tracker["lastAction"] = action
+            tracker["lastPollSeq"] = seq
+            state["taskPollTracker"] = tracker
+        else:
+            reset_task_poll_tracker(state)
 
     elif tool_name in COMMAND_TOOLS:
+        reset_task_poll_tracker(state)
         cmd = extract_command_line(args)
         unquoted = strip_quoted_segments(cmd)
 
@@ -1510,8 +1920,10 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             state["lastCodeEditSeq"] = seq
             state["lastVerifiedRevision"] = ""
             state["lastVerifiedRevisionComplete"] = False
+            state["lastCodeVerifyKind"] = ""
             if state.get("authMode") == "READ_ONLY":
                 state["readOnlyViolation"] = f"Shell command mutated workspace content during READ_ONLY mode (seq={seq})."
+        sync_subagent_workspace_mutation(cwd, state, seq)
 
         # 2. Positive GPG signature audit per repository after commit-creating git commands (NEVER matches verify-commit!).
         if not error_text and GIT_COMMIT_CREATING_PATTERN.search(unquoted):
@@ -1546,7 +1958,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
         # 3. Typed verification execution accounting (git verify-commit NEVER clears code verification).
         if not error_text and has_strict_fidelity_lock(state):
             for out_report in extract_command_output_report_paths(cmd, cwd):
-                record_audit_report_inspection(out_report, state, seq)
+                record_audit_report_inspection(out_report, state, seq, cwd)
 
         verify_kind = classify_verification_command(cmd)
         if verify_kind == "git_signature":
@@ -1558,29 +1970,50 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                     unsigned_map = dict(state.get("unsignedCommitsByRepo") or {})
                     unsigned_map.pop(repo_top, None)
                     state["unsignedCommitsByRepo"] = unsigned_map
-        elif verify_kind == "code_or_test":
+        elif verify_kind in {"test_suite", "build_only"}:
             evidence = list(state.get("verificationEvidence") or [])
+            repo_key = repo_state_key(cwd)
             if error_text:
                 state["lastCodeVerifyFailedSeq"] = seq
+                state["consecutiveFailedVerifies"] = int(state.get("consecutiveFailedVerifies", 0)) + 1
                 evidence.append(
                     {
                         "seq": seq,
-                        "kind": "candidate_code_verify",
+                        "kind": f"candidate_{verify_kind}",
                         "status": "FAIL",
                         "workspaceRevision": post_digest,
                         "revisionComplete": post_complete,
                         "error": error_text[:200],
                     }
                 )
-            else:
-                state["lastCodeVerifySeq"] = seq
-                state["lastCodeVerifyFailedSeq"] = 0
-                state["lastVerifiedRevision"] = post_digest
-                state["lastVerifiedRevisionComplete"] = post_complete
+            elif verify_kind == "build_only" and has_strict_fidelity_lock(state):
+                state["lastBuildOnlyVerifySeq"] = seq
+                state["lastCodeVerifyKind"] = "build_only"
                 evidence.append(
                     {
                         "seq": seq,
-                        "kind": "candidate_code_verify",
+                        "kind": "candidate_build_only",
+                        "status": "TOOL_SUCCESS_REPORTED",
+                        "workspaceRevision": post_digest,
+                        "revisionComplete": post_complete,
+                    }
+                )
+            else:
+                state["lastCodeVerifySeq"] = seq
+                state["lastCodeVerifyFailedSeq"] = 0
+                state["lastCodeVerifyKind"] = verify_kind
+                state["lastVerifiedRevision"] = post_digest
+                state["lastVerifiedRevisionComplete"] = post_complete
+                state["consecutiveFailedVerifies"] = 0
+                if verify_kind == "test_suite":
+                    state["recentFixerSubagentCount"] = 0
+                baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
+                baselines.pop(repo_key, None)
+                state["writerSubagentBaselineByRepo"] = baselines
+                evidence.append(
+                    {
+                        "seq": seq,
+                        "kind": f"candidate_{verify_kind}",
                         "status": "TOOL_SUCCESS_REPORTED",
                         "workspaceRevision": post_digest,
                         "revisionComplete": post_complete,
@@ -1603,6 +2036,8 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
     transcript_path = str(payload.get("transcriptPath") or "")
     assistant_text = get_latest_assistant_content(transcript_path)
     cwd = str(payload.get("cwd") or "")
+    repo_key = repo_state_key(cwd)
+    sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
 
     # 1. Unsigned / indeterminate commit governance block (per-repo).
     unsigned_map = state.get("unsignedCommitsByRepo") or {}
@@ -1641,9 +2076,23 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
             ),
         }
 
+    # 2.6 Block completion claims while audit subagents for this repo were killed/aborted without a clean re-audit.
+    aborted_audits = (state.get("abortedAuditsByRepo") or {}).get(repo_key) or []
+    if aborted_audits and COMPLETION_CLAIM_PATTERN.search(assistant_text) and not BLOCKER_OR_FAIL_PATTERN.search(assistant_text):
+        sample_roles = ", ".join(str(x.get("role") or x.get("type") or "audit") for x in aborted_audits[:3])
+        return {
+            "decision": "continue",
+            "reason": (
+                f"ABORTED-AUDIT STOP BLOCK: {len(aborted_audits)} audit subagent(s) for this repository were "
+                f"aborted/killed before completing ({sample_roles}). Re-run the pending audit(s) cleanly or "
+                "report partial/blocked status honestly."
+            ),
+        }
+
     last_code_edit = int(state.get("lastCodeEditSeq", 0))
     last_verify = int(state.get("lastCodeVerifySeq", 0))
     last_verify_failed = int(state.get("lastCodeVerifyFailedSeq", 0))
+    last_build_only = int(state.get("lastBuildOnlyVerifySeq", 0))
     current_digest, current_complete = compute_workspace_revision(cwd)
     verified_rev = str(state.get("lastVerifiedRevision") or "")
     verified_complete = bool(state.get("lastVerifiedRevisionComplete", False))
@@ -1665,11 +2114,20 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
                 ),
             }
 
-    # 4. Block concluding after unverified or stale-revision workspace edits.
+    # 4. Block concluding after unverified or stale-revision workspace edits (distinguishing build-only under strict lock).
     if last_code_edit > last_verify or (last_code_edit > 0 and rev_stale):
         asking_question = assistant_text.strip().endswith("?") and not COMPLETION_CLAIM_PATTERN.search(assistant_text)
         reporting_blocker = bool(BLOCKER_OR_FAIL_PATTERN.search(assistant_text))
         if not asking_question and not reporting_blocker:
+            if has_strict_fidelity_lock(state) and last_build_only >= last_code_edit > last_verify:
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        "BUILD-ONLY-VERIFICATION STOP BLOCK: Only a compile/lint/build-only command ran since "
+                        "the last workspace edit while FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Run real test "
+                        "and Stage-2 verification (or report a concrete blocker) before declaring completion."
+                    ),
+                }
             return {
                 "decision": "continue",
                 "reason": (
