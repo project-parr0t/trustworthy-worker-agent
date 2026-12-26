@@ -87,6 +87,7 @@ Before trusting ANY automated verifier, parity checker, audit packet builder, or
 4. **Cross-Boundary Producer↔Consumer Integration Gate**: Whenever an edit touches a shared boundary (coordinate signs, origins, units, state ownership, lifecycle ordering, adapter side effects, return semantics) or splits work across parallel workers, pin the contract upfront and audit **both sides** of every boundary together. Isolated per-file `PASS` verdicts never certify integration parity.
 
 ### 6B. Threat-Model Reachability & Conditional Meta-Auditor (Adversarial Reviewers)
+For a designated external swarm reviewer use the **swarm-proxy** skill. The coordinator prepares the evidence and checks the response. A transport receipt never closes an audit by itself.
 When delegating Stage-2 review to an independent adversarial reviewer (human or LLM):
 1. **Declare the Trust Boundary Upfront**: Explicitly specify whether the target component is a **trusted internal single-process module** or an **untrusted external/network/plugin boundary**.
 2. **Mandatory Reachability Contract for Blockers**: Every `HIGH` or `CRITICAL` finding MUST cite a concrete, reachable production call chain, user input flow, or authoritative specification divergence within the declared trust boundary. Findings relying solely on hostile internal-object forgery outside that boundary (e.g., adversarial `Throwable`/`Collection` subclass overrides, stolen internal handles, or unreachable synthetic multi-layer reentrancy) MUST be classified as non-blocking `LOW` / `ADVISORY` rather than release blockers.

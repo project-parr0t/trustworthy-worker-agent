@@ -3,12 +3,12 @@ name: opencodex-astra
 description: >-
   Consult, review with, or collaborate with the local astra (gpt-6.3-astra) model
   via an OpenCodex / OpenAI-compatible HTTP proxy server (default 127.0.0.1:10100).
-  Use whenever the user mentions astra, gpt-6-astra, gpt-6.3-astra, or opencodex review.
+  Use for an explicit Astra consultation or its advanced tool loop. For designated swarm relays use swarm-proxy.
 ---
 
 # OpenCodex Astra Collaboration Skill
 
-Use this skill whenever the user asks to consult, review with, critique, or generate narrative/design/balance content with the **`astra`** (`gpt-6.3-astra`) model.
+For a designated swarm relay, follow **swarm-proxy** instead. Use this skill whenever the user asks to consult, review with, critique, or generate narrative/design/balance content with the **`astra`** (`gpt-6.3-astra`) model.
 
 ## Critical Connection Rules
 
@@ -86,7 +86,7 @@ python "<SKILL_DIR>/scripts/ask_astra.py" `
 5. **Surgical Patches for Existing Files — NEVER Regenerate Whole Files**:
    - When modifying existing files, pass only the relevant file/line range (`--file path:start-end`) and instruct `gpt-6.3-astra` to return compact `TARGET` / `REPLACEMENT` blocks (or unified diff) instead of re-emitting 500–2,000 lines verbatim.
 6. **Mechanical Micro-Fix Exception & Batching (No 1-Line Proxy Round-Trips)**:
-   - All substantive architecture, logic, security rules, narrative/localization authoring, and code reviews MUST still run through `gpt-6.3-astra` with verified `RECEIPT`.
+   - Within an explicit Astra assignment, all substantive work MUST still run through `gpt-6.3-astra` with verified `RECEIPT`.
    - **Purely mechanical 1–5 line build/compile fixes** (missing `import`, package/identifier typo, constructor argument order mismatch explicitly diagnosed by `javac`/compiler, trivial test assertion/import wiring) MAY be applied directly by the worker **without** an extra HTTP proxy round-trip (unless the user explicitly mandates Astra-only for all edits), provided zero design/algorithm/security semantics change and the final diff is still reviewed by `gpt-6.3-astra`.
    - When non-trivial compile or test errors remain, **batch all errors from the run into ONE `--effort low` or `medium` patch call** instead of firing one call per line/error.
 

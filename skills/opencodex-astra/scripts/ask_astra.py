@@ -357,7 +357,7 @@ class AgentToolbox:
         entries: list[str] = []
         if recursive:
             for root, dirs, files in os.walk(p):
-                dirs[:] = sorted(d for d in dirs if d not in {".git", "build", ".gradle", "node_modules"})
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"build", "node_modules"})
                 for fn in sorted(files):
                     if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
                         continue
@@ -405,7 +405,7 @@ class AgentToolbox:
             files.append(p)
         elif p.is_dir():
             for root, dirs, fns in os.walk(p):
-                dirs[:] = sorted(d for d in dirs if d not in {".git", "build", ".gradle", "node_modules"})
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"build", "node_modules"})
                 for fn in sorted(fns):
                     if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
                         continue

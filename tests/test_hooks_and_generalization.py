@@ -7,10 +7,10 @@ Each test below corresponds directly to asserted behaviors:
   2. Strict protojson camelCase output shapes (zero unrecognized keys; optional defaults omitted).
   3. Registered shell command execution from `hooks.json` with UTF-8 BOM + Unicode and `PLUGIN_DATA`.
   4. Handler-level fail-closed behavior on malformed JSON, missing tool args, and Stop termination-reason safety.
-  5. Live outgoing `git push` GPG signature checks (unsigned HEAD & multi-commit outgoing history) and `-C` vs `-c`.
+  5. Retirement of legacy signing obligations.
   6. Persistent Read-Only Audit Mode: negated ("Do not apply the fix"), quoted, explanatory, and generic
      continuation inputs keep READ_ONLY; complete safe forms allow, `git branch foo`/`git add` deny, unknown
-     shell escalates to `force_ask` AND still records pre-revision snapshot for retrospective mutation detection.
+     shell defers to the host and still records a pre-revision snapshot for retrospective mutation detection.
   7. Strict target-bound anti-tampering: state DB unconditionally denied; file-specific authorization only
      (package name alone denied; negated "Do not update hooks.json" denied; `hooks.json` does not unlock `config.json`).
   8. Direct-read provenance, mutation invalidation, SHA-256 freshness, `CHECKPOINT`, and transcript rotation.
@@ -232,49 +232,13 @@ class TestMechanicalHooks(unittest.TestCase):
         )
         self.assertEqual(out1, {})
 
-    def test_live_git_push_signature_check_and_case_sensitive_git_C(self) -> None:
-        for bad_cmd in (
-            "git commit --no-gpg-sign -m test",
-            "git -c commit.gpgsign=false commit -m x",
-            "git push --no-verify origin main",
-        ):
-            res = run_hook(
-                self.base_payload("PreToolUse", toolCall={"id": "1", "name": "run_command", "args": {"CommandLine": bad_cmd}}),
-                plugin_data=self.plugin_data,
-            )
-            self.assertEqual(res["decision"], "deny", f"Expected deny for: {bad_cmd}")
-
-        self.assertEqual(
-            run_hook(
-                self.base_payload("PreToolUse", toolCall={"id": "2", "name": "run_command", "args": {"CommandLine": 'git commit -S -m "Block --no-gpg-sign and --no-verify"'}}),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
-        )
-
-        # Real repo with unsigned commit (no prior PostToolUse!) + `-c` flag must NOT confuse `-C`.
-        self.init_git_repo()
-        (self.workspace / "a.py").write_text("x = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "a.py"], cwd=str(self.workspace), check=True)
-        subprocess.run(["git", "commit", "-m", "unsigned test"], cwd=str(self.workspace), check=True, capture_output=True)
-
-        deny_push_live = run_hook(
-            self.base_payload("PreToolUse", toolCall={"id": "3", "name": "run_command", "args": {"CommandLine": 'git -c push.default=simple push "origin" "main:main"'}}),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(deny_push_live["decision"], "deny")
-        self.assertIn("UNSIGNED-COMMIT PUSH BLOCKED", deny_push_live["reason"])
-        self.assertIn("has GPG status 'N'", deny_push_live["reason"])
-
-        self.append_transcript(
-            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Committed successfully."}
-        )
-        stop_unsigned = run_hook(
-            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(stop_unsigned["decision"], "continue")
-        self.assertIn("UNSIGNED-COMMIT GOVERNANCE BLOCK", stop_unsigned["reason"])
+    def test_no_signing_obligations(self) -> None:
+        for cmd in ("git commit -m example", "git push origin main", "git commit --no-gpg-sign -m example"):
+            call = {"id": "example", "name": "run_command", "args": {"CommandLine": cmd}}
+            pre = run_hook(self.base_payload("PreToolUse", toolCall=call), plugin_data=self.plugin_data)
+            self.assertEqual(pre["decision"], "allow")
+            run_hook(self.base_payload("PostToolUse", toolCall=call), plugin_data=self.plugin_data)
+        self.assertEqual(run_hook(self.base_payload("Stop"), plugin_data=self.plugin_data)["decision"], "allow")
 
     def test_verify_before_write_provenance_freshness_checkpoint_and_rotation(self) -> None:
         target = self.workspace / "app.py"
@@ -320,7 +284,7 @@ class TestMechanicalHooks(unittest.TestCase):
             "deny",
         )
 
-    def test_persistent_read_only_negations_shell_tiers_and_ask_mutation_snapshot(self) -> None:
+    def test_persistent_read_only_negations_shell_tiers_and_mutation_snapshot(self) -> None:
         self.init_git_repo()
         target = self.workspace / "service.py"
         target.write_text("x = 1\n", encoding="utf-8")
@@ -352,7 +316,7 @@ class TestMechanicalHooks(unittest.TestCase):
                 f"Input must NOT unlock READ_ONLY: {must_stay_ro}",
             )
 
-        # Safe complete forms -> allow; mutating git forms -> deny; unknown script -> force_ask
+        # Safe complete forms -> allow; mutating git forms -> deny; unknown script -> host policy
         self.assertEqual(
             run_hook(self.base_payload("PreToolUse", lastUserInput="Proceed.", toolCall={"id": "s1", "name": "run_command", "args": {"CommandLine": "git branch --list"}}), plugin_data=self.plugin_data)["decision"],
             "allow",
@@ -372,12 +336,12 @@ class TestMechanicalHooks(unittest.TestCase):
                 f"Expected deny in READ_ONLY for: {bad_shell}",
             )
 
-        # Unknown command returns force_ask AND still captures pre-revision snapshot so approved mutation is caught!
-        ask_res = run_hook(
+        # Unknown commands use host permissions. Keep a snapshot to catch actual mutations.
+        shell_res = run_hook(
             self.base_payload("PreToolUse", lastUserInput="Proceed.", toolCall={"id": "ask-1", "name": "run_command", "args": {"CommandLine": "python inspect_script.py"}}),
             plugin_data=self.plugin_data,
         )
-        self.assertEqual(ask_res["decision"], "force_ask")
+        self.assertEqual(shell_res, {"decision": "allow"})
         target.write_text("x = 999\n", encoding="utf-8")
         run_hook(
             self.base_payload("PostToolUse", lastUserInput="Proceed.", toolCall={"id": "ask-1", "name": "run_command", "args": {"CommandLine": "python inspect_script.py"}}),
@@ -414,6 +378,31 @@ class TestMechanicalHooks(unittest.TestCase):
             run_hook(self.base_payload("PreToolUse", lastUserInput=unlock_prompt, toolCall={"id": "u1", "name": "edit_file", "args": {"Path": str(target)}}), plugin_data=self.plugin_data)["decision"],
             "allow",
         )
+
+    def test_pretool_repeated_read_only_calls_defer_without_permission_overrides(self) -> None:
+        calls = [
+            ("run_command", {"CommandLine": "Get-Content source.py | Select-Object -First 30"}),
+            ("run_command", {"CommandLine": "python inspect_project.py"}),
+            ("run_command", {"CommandLine": "python relay.py verify --provider claude --packet packet.json"}),
+            ("invoke_subagent", {"Subagents": [{"TypeName": kind, "Prompt": "Relay only"}
+                                               for kind in ("claude-proxy", "opencodex-proxy")]}),
+        ]
+        for round_id in range(2):
+            for index, (name, args) in enumerate(calls):
+                payload = self.base_payload(
+                    "PreToolUse", lastUserInput="검토만 해줘.",
+                    toolCall={"name": name, "id": f"{round_id}-{index}", "args": args},
+                )
+                self.assertEqual(run_hook(payload, plugin_data=self.plugin_data), {"decision": "allow"})
+        for name, args in [
+            ("run_command", {"CommandLine": "Set-Content source.py bad"}),
+            ("write_file", {"Path": str(self.workspace / "new.py")}),
+            ("invoke_subagent", {"TypeName": "self", "Prompt": "Modify files"}),
+        ]:
+            payload = self.base_payload("PreToolUse", lastUserInput="계속해", toolCall={"name": name, "args": args})
+            result = run_hook(payload, plugin_data=self.plugin_data)
+            self.assertEqual(result["decision"], "deny")
+            self.assertIn("READ-ONLY", result["reason"])
 
     def test_target_bound_anti_tampering_and_negations(self) -> None:
         hook_file = self.workspace / "trustworthy-worker-agent" / "hooks.json"
@@ -501,7 +490,7 @@ class TestMechanicalHooks(unittest.TestCase):
         run_hook(self.base_payload("PostToolUse", toolCall={"id": "id-b", "name": "run_command", "args": {"CommandLine": "python mutate_untracked.py"}}), plugin_data=self.plugin_data)
         run_hook(self.base_payload("PostToolUse", toolCall={"id": "id-a", "name": "run_command", "args": {"CommandLine": "python noop.py"}}), plugin_data=self.plugin_data)
 
-        # 4. Informational commands MUST NOT clear code verification (and git verify-commit must NOT trigger commit-creating regex!)
+        # 4. Informational commands MUST NOT clear code verification
         for info_cmd in (
             "python -m unittest --help",
             "pytest --version",
@@ -513,7 +502,7 @@ class TestMechanicalHooks(unittest.TestCase):
         ):
             run_hook(self.base_payload("PostToolUse", toolCall={"id": f"inf-{info_cmd[:8]}", "name": "run_command", "args": {"CommandLine": info_cmd}}), plugin_data=self.plugin_data)
 
-        # Assert EXACT Stop reason is UNVERIFIED-EDIT STOP BLOCK (NOT unsigned-commit governance!).
+        # Assert EXACT Stop reason is UNVERIFIED-EDIT STOP BLOCK.
         self.append_transcript({"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "수정을 완료했습니다."})
         stop_unverified = run_hook(
             self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
@@ -710,29 +699,6 @@ class TestMechanicalHooks(unittest.TestCase):
                 },
             ),
             plugin_data=self.plugin_data,
-        )
-        self.assertEqual(
-            run_hook(
-                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
-        )
-
-    def test_unexpanded_shell_var_push_denied_without_ghost_obligation(self) -> None:
-        # `git -C $repo push` MUST still fail-closed deny on push, without creating a permanent ghost key.
-        deny_var_push = run_hook(
-            self.base_payload(
-                "PreToolUse",
-                toolCall={"id": "gp-1", "name": "run_command", "args": {"CommandLine": "git -C $repo push origin main"}},
-            ),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(deny_var_push["decision"], "deny")
-        self.assertIn("UNSIGNED-COMMIT PUSH BLOCKED", deny_var_push["reason"])
-
-        self.append_transcript(
-            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Checking status."}
         )
         self.assertEqual(
             run_hook(
@@ -965,7 +931,7 @@ class TestMechanicalHooks(unittest.TestCase):
         run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput="Check status again."), plugin_data=self.plugin_data)
         self.assertEqual(run_hook(self.base_payload("PreToolUse", toolCall=tc_status), plugin_data=self.plugin_data)["decision"], "allow")
 
-    def test_test_bypass_and_unconditional_skip_require_force_ask_while_conditional_skip_allowed(self) -> None:
+    def test_test_bypass_and_unconditional_skip_warn_once_without_plugin_prompts(self) -> None:
         svc = self.workspace / "svc.py"
         svc.write_text("def run(): return 1\n", encoding="utf-8")
         test_file = self.workspace / "test_svc.py"
@@ -986,8 +952,7 @@ class TestMechanicalHooks(unittest.TestCase):
                 ),
                 plugin_data=self.plugin_data,
             )
-            self.assertEqual(res["decision"], "force_ask", f"Expected force_ask for: {snippet}")
-            self.assertIn("TEST-BYPASS GUARD", res["reason"])
+            self.assertEqual(res, {"decision": "allow"})
 
         for skip_snippet in ('@Disabled', '@Ignore', '@unittest.skip("temp")', '@pytest.mark.skip(reason="x")', 'it.skip("x", () => {})'):
             res = run_hook(
@@ -997,8 +962,14 @@ class TestMechanicalHooks(unittest.TestCase):
                 ),
                 plugin_data=self.plugin_data,
             )
-            self.assertEqual(res["decision"], "force_ask", f"Expected force_ask for: {skip_snippet}")
-            self.assertIn("UNCONDITIONAL_TEST_SKIP", res["reason"])
+            self.assertEqual(res, {"decision": "allow"})
+
+        notice = self.base_payload("PreInvocation", invocationNum=1)
+        warnings = str(run_hook(notice, plugin_data=self.plugin_data))
+        self.assertEqual(warnings.count("TEST_COMPAT_DETOUR"), 1)
+        self.assertEqual(warnings.count("UNCONDITIONAL_TEST_SKIP"), 1)
+        self.assertNotIn("attachCompatibilityForTest", warnings)
+        self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})
 
         for cond_skip in ('@unittest.skipIf(True, "ok")', '@unittest.skipUnless(False, "ok")', '@pytest.mark.skipif(True, reason="ok")'):
             res = run_hook(
@@ -1009,6 +980,8 @@ class TestMechanicalHooks(unittest.TestCase):
                 plugin_data=self.plugin_data,
             )
             self.assertEqual(res["decision"], "allow", f"Conditional skip must remain allowed: {cond_skip}")
+
+        self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})
 
         # Editing an existing test file surfaces MODIFIED_EXISTING_TESTS on next PreInvocation
         run_hook(self.base_payload("PostToolUse", toolCall={"id": "ed-tst", "name": "edit_file", "args": {"Path": str(test_file)}}), plugin_data=self.plugin_data)
@@ -1043,7 +1016,7 @@ class TestMechanicalHooks(unittest.TestCase):
             self.assertEqual(stop_bo["decision"], "continue", f"build_only must not clear strict lock: {build_cmd}")
             self.assertIn("BUILD-ONLY-VERIFICATION STOP BLOCK", stop_bo["reason"])
 
-        # Packaging commands while unverified -> force_ask
+        # Unverified packaging produces one agent warning across the whole batch.
         for pkg_cmd in (
             "pyinstaller app.spec",
             "jpackage --name app",
@@ -1055,8 +1028,12 @@ class TestMechanicalHooks(unittest.TestCase):
                 self.base_payload("PreToolUse", toolCall={"id": f"pkg-{pkg_cmd[:5]}", "name": "run_command", "args": {"CommandLine": pkg_cmd}}),
                 plugin_data=self.plugin_data,
             )
-            self.assertEqual(res_pkg["decision"], "force_ask", f"Expected force_ask for packaging: {pkg_cmd}")
-            self.assertIn("UNVERIFIED-PACKAGING GUARD", res_pkg["reason"])
+            self.assertEqual(res_pkg, {"decision": "allow"})
+        notice = self.base_payload("PreInvocation", invocationNum=1)
+        self.assertEqual(str(run_hook(notice, plugin_data=self.plugin_data)).count("UNVERIFIED-PACKAGING GUARD"), 1)
+        self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})
+        still_blocked = run_hook(self.base_payload("Stop", continuationActive=False), plugin_data=self.plugin_data)
+        self.assertEqual(still_blocked["decision"], "continue")
 
         # Passing test_suite clears both Stop block and packaging guard!
         run_hook(
@@ -1074,6 +1051,8 @@ class TestMechanicalHooks(unittest.TestCase):
             )["decision"],
             "allow",
         )
+
+        self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})
 
         # Without strict lock, build_only is permitted to clear standard edits
         non_strict_data = self.base / "plugin_data_non_strict"
@@ -1107,7 +1086,7 @@ class TestMechanicalHooks(unittest.TestCase):
             "lastVerifiedRevision": "",
             "lastVerifiedRevisionComplete": False,
             "pendingShellPreRevisions": {},
-            "unsignedCommitsByRepo": {},
+            "unsignedCommitsByRepo": {str(self.workspace): "obsolete"},
             "incompleteAuditReports": {},
             "readOnlyViolation": "",
             "lockedDirectives": [],
@@ -1130,6 +1109,7 @@ class TestMechanicalHooks(unittest.TestCase):
         ver = conn.execute("SELECT schema_version FROM conversation_state WHERE conversation_id = ?", (self.conv_id,)).fetchone()[0]
         conn.close()
         self.assertEqual(ver, 6)
+        self.assertNotIn("UNSIGNED", json.dumps(run_hook(self.base_payload("PreInvocation", invocationNum=0), plugin_data=self.plugin_data)))
 
         # 6x rereads + 3x failed verifies + 3x fixer subagents -> CHURN_ALERT
         big = self.workspace / "big.py"

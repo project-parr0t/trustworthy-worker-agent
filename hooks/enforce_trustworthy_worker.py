@@ -7,31 +7,24 @@ using ACID transactional SQLite state stored in PLUGIN_DATA (or user-private sta
   - SessionStart: Announces active mechanical enforcement and records context epoch.
   - PreInvocation: Persists user authorization & directives, detects context compaction
     CHECKPOINT / transcript rotation, invalidates stale read receipts, and surfaces any
-    unresolved verification, signature, or read-only obligations.
+    unresolved verification or read-only obligations.
   - PreToolUse (handler-level fail-closed):
-      * GPG signing & git hook bypass flags (--no-gpg-sign, commit.gpgsign=false, --no-verify)
-      * LIVE outgoing-commit GPG signature inspection before `git push` (affirmative valid
-        signatures required across all outgoing commits; reconciles per-repo state)
       * Strict target-bound anti-tampering (state DB unconditionally non-editable via file
         or shell tools; config.json & plugin source files require explicit file-specific
         affirmative authorization with no negation)
       * Persistent Read-Only Audit Mode (quoted/negated/explanatory/continuation text never
-        unlocks; denies mutating shell commands including `git add`; auto-allows only complete
-        single-command safe read-only forms; escalates unknown commands via `force_ask` while
-        still capturing pre-execution content-revision snapshots)
+        unlocks, recognized mutations are denied, other calls retain host permission checks
+        and pre-execution content snapshots).
       * Verify-Before-Write (strict `direct_read` provenance with valid SHA-256 + mtimeNs + size
         freshness check bound to current context epoch; mutations invalidate prior read receipts)
       * Strict tool argument schema validation (missing target/command fails closed)
   - PostToolUse: Records versioned `direct_read` receipts, invalidates read receipts on mutation,
-    computes content-based workspace revision digests (`git status --porcelain=v1 -uall` +
-    HEAD + `git diff HEAD` + untracked file hashes, tracking completeness explicitly) correlated
-    per `toolCall.id`, inspects `git log -1` GPG signature status per repository (persisting
-    indeterminate failures), and tracks actual verification invocations (excluding informational
-    flags like `--help`/`--version`/`-V`/`--fixtures` while preserving verbose `-v`).
+    computes workspace revision digests correlated per toolCall.id and tracks verification
+    commands while excluding informational flags.
   - Stop: Host-bounded recovery gate (respects `continuationActive` and `terminationReason`)
     blocking unsupported completion claims when workspace content changed or revision became
-    unavailable since last passing verification, when unsigned/indeterminate commits exist,
-    when a shell read-only mutation occurred, or when a substantive proposal omits a preceding
+    unavailable since last passing verification, when a shell read-only mutation occurred,
+    or when a substantive proposal omits a preceding
     non-empty [자체 점검] / [Self-Audit] block.
 
 Requires Python 3.9+ and SQLite 3.24+ (UPSERT). Zero external dependencies.
@@ -76,6 +69,7 @@ REPORT_ARTIFACT_EXTENSIONS = {".md", ".markdown", ".txt", ".json", ".csv"}
 
 # Explicit read-only audit mandate patterns (English & Korean).
 READ_ONLY_PATTERNS = [
+    re.compile(r"(?:검토|분석|검사|진단|리뷰)\s*만\s*(?:해|하|부탁)"),
     re.compile(r"\bread[- ]?only\b", re.IGNORECASE),
     re.compile(r"\b(?:audit|inspect|report|diagnose|analyze|review)\s+only\b", re.IGNORECASE),
     re.compile(
@@ -140,30 +134,6 @@ MUTATING_SHELL_PATTERNS = [
     re.compile(r"(?:^|[^0-9&])>>?(?!=)\s*\S+"),
     re.compile(r"\btee\s+", re.IGNORECASE),
 ]
-
-# Shell chaining / redirection / command-substitution tokens disallowed in single-command safe allowlist.
-SHELL_COMPOUND_PATTERN = re.compile(r"(?:[;&|<>`]|\$\()")
-
-# Conservative allowlist of COMPLETE single-command read-only forms (no compound operators, no output flags).
-SAFE_READ_ONLY_SHELL_PATTERNS = [
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*(?:status|log|show|rev-parse|verify-commit|ls-files|grep|describe)(?:\s+[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*diff(?:\s+(?!.*--output\b)[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*branch(?:\s+(?:--list|-l|-a|--all|-r|--remotes|-v|-vv))*\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*remote(?:\s+-v)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*tag\s+(?:-l|--list)(?:\s+[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*(?:ls|dir|pwd|cat|type|head|tail|wc|rg|grep|findstr|where|which|file|stat|Get-ChildItem|Get-Content|Select-String|Get-Location)(?:\s+[^<>|;&`]+)?\s*$", re.IGNORECASE),
-]
-
-# Git subcommand patterns anchored to actual git invocation (so `git verify-commit` NEVER matches `commit`!).
-GIT_COMMIT_CREATING_PATTERN = re.compile(
-    r"(?:^|[;&|]\s*)git\s+(?:-[Cc]\s+\S+\s+)*(?:commit|merge|rebase|cherry-pick|revert)(?:\s|$)"
-)
-GIT_PUSH_PATTERN = re.compile(
-    r"(?:^|[;&|]\s*)git\s+(?:-[Cc]\s+\S+\s+)*push(?:\s|$)"
-)
-GIT_SIG_VERIFY_CMD_PATTERN = re.compile(
-    r"(?:^|[;&|]\s*)git\s+(?:-[Cc]\s+\S+\s+)*verify-commit(?:\s|$)"
-)
 
 # Informational/non-verifying flags: case-sensitive for `-V`/`-h` so lowercase `-v` (verbose) is PRESERVED!
 NON_VERIFY_INFO_CASE_SENSITIVE = re.compile(r"(?:^|\s)(?:-V|-h)(?:\s|$)")
@@ -403,19 +373,6 @@ def extract_command_line(args: dict[str, Any]) -> str:
     return ""
 
 
-def extract_git_target_dir(cmd: str, default_cwd: str) -> str:
-    """Case-sensitively extract target directory from `git -C <path>` (never conflating `-c`)."""
-    m = re.search(r'\bgit\s+(?:-c\s+\S+\s+)*-C\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', cmd)
-    if m:
-        raw_dir = m.group(1) or m.group(2) or m.group(3) or ""
-        if raw_dir:
-            # Unexpanded shell variables (e.g., `$repo`, `%REPO%`) are never valid literal directories.
-            if raw_dir.startswith("$") or (raw_dir.startswith("%") and raw_dir.endswith("%")):
-                return ""
-            return resolve_path(raw_dir, default_cwd)
-    return resolve_path(default_cwd, default_cwd) if default_cwd else ""
-
-
 def get_git_toplevel(target_dir: str) -> str:
     if not target_dir or not os.path.isdir(target_dir):
         return ""
@@ -534,137 +491,12 @@ def compute_workspace_revision(cwd: str) -> tuple[str, bool]:
         return "", False
 
 
-def inspect_commit_gpg_signature(target_dir: str, rev: str = "HEAD") -> dict[str, str] | None:
-    """Directly inspect cryptographic GPG signature of a git commit rev."""
-    if not target_dir or not os.path.isdir(target_dir):
-        return None
-    try:
-        proc = subprocess.run(
-            ["git", "-C", target_dir, "log", "-1", "--pretty=format:%H|%G?|%GS|%GF", rev],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode != 0 or "|" not in proc.stdout:
-            return None
-        parts = proc.stdout.strip().split("|", 3)
-        if len(parts) < 2:
-            return None
-        return {
-            "commit": parts[0].strip(),
-            "status": parts[1].strip(),
-            "signer": parts[2].strip() if len(parts) > 2 else "",
-            "fingerprint": parts[3].strip() if len(parts) > 3 else "",
-        }
-    except Exception:
-        return None
-
-
 def safe_shell_tokens(text: str) -> list[str]:
     """Tokenize a shell command preserving quoted values (strips surrounding quotes cleanly)."""
     try:
         return shlex.split(text, posix=True)
     except ValueError:
         return [t.strip("\"'") for t in text.split() if t.strip("\"'")]
-
-
-def inspect_outgoing_push_signatures(target_dir: str, cmd: str) -> tuple[bool, str, str]:
-    """
-    Inspect ALL outgoing commits for a `git push` command.
-    Uses quote-preserving tokenization so quoted remotes/refspecs are never discarded.
-    Returns (all_valid, offending_commit_or_reason, detail).
-    """
-    if not target_dir or not os.path.isdir(target_dir):
-        return False, "INDETERMINATE", "Target repository directory not found."
-
-    # Find the `git [opts] push ...` segment preserving quoted remote & refspec arguments.
-    remote_name = ""
-    ref_pairs: list[tuple[str, str]] = []
-    for seg in re.split(r"(?:&&|\|\||;|\n)", cmd):
-        tokens = safe_shell_tokens(seg)
-        if not tokens or os.path.basename(tokens[0]).lower() not in {"git", "git.exe"}:
-            continue
-        # Walk git global options (-C <dir>, -c <k=v>, --git-dir=..., etc.) to find the subcommand.
-        idx = 1
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
-                idx += 2
-                continue
-            if tok.startswith("-"):
-                idx += 1
-                continue
-            break
-        if idx < len(tokens) and tokens[idx] == "push":
-            pos_args = [t for t in tokens[idx + 1 :] if t and not t.startswith("-")]
-            if pos_args:
-                remote_name = pos_args[0]
-            if len(pos_args) >= 2:
-                for spec in pos_args[1:]:
-                    parts = spec.split(":", 1)
-                    src = parts[0].lstrip("+")
-                    dst = parts[1] if len(parts) == 2 and parts[1] else src
-                    if src:
-                        ref_pairs.append((src, dst))
-            break
-    if not ref_pairs:
-        # Resolve current branch name so explicit `git push <remote>` compares `<remote>/<branch>..HEAD`.
-        br_proc = subprocess.run(
-            ["git", "-C", target_dir, "symbolic-ref", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        cur_branch = br_proc.stdout.strip() if br_proc.returncode == 0 and br_proc.stdout.strip() else ""
-        ref_pairs = [("HEAD", cur_branch or "HEAD")]
-
-    checked_any = False
-    for src, dst in ref_pairs:
-        # Use explicit remote + dst ref when provided; otherwise upstream @{u}.
-        if remote_name and dst and dst != "HEAD":
-            rev_range = f"{remote_name}/{dst}..{src}"
-        else:
-            rev_range = f"@{{u}}..{src}"
-        rev_proc = subprocess.run(
-            ["git", "-C", target_dir, "rev-list", rev_range],
-            capture_output=True,
-            text=True,
-            timeout=2.5,
-            check=False,
-        )
-        if rev_proc.returncode == 0:
-            commits = [c.strip() for c in rev_proc.stdout.splitlines() if c.strip()]
-            if not commits:
-                commits = [src]
-        else:
-            rev_fallback = subprocess.run(
-                ["git", "-C", target_dir, "rev-list", src],
-                capture_output=True,
-                text=True,
-                timeout=2.5,
-                check=False,
-            )
-            if rev_fallback.returncode != 0:
-                return False, "INDETERMINATE", f"Could not enumerate commits for ref '{src}'."
-            commits = [c.strip() for c in rev_fallback.stdout.splitlines() if c.strip()]
-
-        for c in commits:
-            sig = inspect_commit_gpg_signature(target_dir, c)
-            if sig is None:
-                return False, "INDETERMINATE", f"Could not inspect GPG signature for commit '{c}'."
-            checked_any = True
-            if sig["status"] not in {"G", "U"}:
-                return (
-                    False,
-                    sig["commit"],
-                    f"Outgoing commit {sig['commit'][:10]} (ref '{src}') has GPG status '{sig['status']}' (requires 'G' or 'U').",
-                )
-
-    if not checked_any:
-        return False, "INDETERMINATE", "No outgoing commits could be verified."
-    return True, "", "All outgoing commits have valid GPG signatures."
 
 
 def default_state(conv_id: str) -> dict[str, Any]:
@@ -680,12 +512,12 @@ def default_state(conv_id: str) -> dict[str, Any]:
         "lastCodeEditSeq": 0,
         "lastCodeVerifySeq": 0,
         "lastCodeVerifyFailedSeq": 0,
+        "failedTestsPending": False,
         "lastCodeVerifyKind": "",
         "lastBuildOnlyVerifySeq": 0,
         "lastVerifiedRevision": "",
         "lastVerifiedRevisionComplete": False,
         "pendingShellPreRevisions": {},  # toolCall.id -> {digest, complete}
-        "unsignedCommitsByRepo": {},  # repo_toplevel -> commit_hash_or_INDETERMINATE
         "incompleteAuditReports": {},  # normalized_report_key -> {path, reason, seq}
         "activeAuditSubagentsByRepo": {},  # repo_key -> [{role, type, seq}]
         "abortedAuditsByRepo": {},  # repo_key -> [{role, type, seq}]
@@ -713,7 +545,6 @@ def validate_loaded_state(loaded: Any, conv_id: str) -> dict[str, Any]:
         raise ValueError("State conversationId mismatch")
     for dict_key in (
         "readReceipts",
-        "unsignedCommitsByRepo",
         "incompleteAuditReports",
         "activeAuditSubagentsByRepo",
         "abortedAuditsByRepo",
@@ -728,11 +559,8 @@ def validate_loaded_state(loaded: Any, conv_id: str) -> dict[str, Any]:
     state.update(loaded)
     if not isinstance(state.get("taskPollTracker"), dict):
         state["taskPollTracker"] = default_state(conv_id)["taskPollTracker"]
-    # Prune ghost entries keyed by non-existent/unexpanded variable paths while keeping all real repo obligations.
-    raw_unsigned = state.get("unsignedCommitsByRepo") or {}
-    state["unsignedCommitsByRepo"] = {
-        k: v for k, v in raw_unsigned.items() if isinstance(k, str) and os.path.isdir(k)
-    }
+    # Discard obsolete signing obligations from older installations.
+    state.pop("unsignedCommitsByRepo", None)
     state["schemaVersion"] = SCHEMA_VERSION
     return state
 
@@ -1086,7 +914,7 @@ def is_test_file_path(resolved_path: str) -> bool:
 
 def classify_verification_command(cmd: str) -> str:
     """
-    Classify command into 'test_suite', 'build_only', 'git_signature', or ''.
+    Classify command into 'test_suite', 'build_only', or ''.
     Splits compound shell commands into segments and inspects actual command invocations.
     Excludes informational/help/version flags (-V, -h, --help, --version, --fixtures) while
     preserving lowercase verbose `-v` (e.g. `python -m unittest discover -s tests -v`).
@@ -1095,8 +923,6 @@ def classify_verification_command(cmd: str) -> str:
     if not cmd:
         return ""
     unquoted = strip_quoted_segments(cmd)
-    if GIT_SIG_VERIFY_CMD_PATTERN.search(unquoted):
-        return "git_signature"
 
     saw_build_only = False
     segments = [s.strip() for s in re.split(r"(?:&&|\|\||;|\n)", unquoted) if s.strip()]
@@ -1160,62 +986,16 @@ def collect_unverified_packaging_reasons(cwd: str, state: dict[str, Any]) -> lis
     return reasons
 
 
-def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> tuple[str, str] | None:
-    """Return (decision, reason) if command must be denied or escalated, else None."""
+def command_denial(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> str | None:
+    """Return a hard denial reason, or defer to normal host policy."""
     unquoted = strip_quoted_segments(cmd)
 
-    # 1. GPG signing bypass prohibition (unconditional).
-    if re.search(r"(?:^|\s)--no-gpg-sign(?:\s|$)", unquoted, re.IGNORECASE):
-        return (
-            "deny",
-            "GPG-SIGNING BYPASS BLOCKED: '--no-gpg-sign' is strictly forbidden. "
-            "All commits must be GPG-signed; if signing fails, STOP and ask the user.",
-        )
-    if re.search(r"commit\.gpgsign\s*[=\s]\s*false\b", unquoted, re.IGNORECASE) or re.search(
-        r"\bgpgsign\s*[=\s]\s*false\b", unquoted, re.IGNORECASE
-    ):
-        return (
-            "deny",
-            "GPG-SIGNING BYPASS BLOCKED: Disabling 'commit.gpgsign' is strictly forbidden. "
-            "All commits must be GPG-signed; if signing fails, STOP and ask the user.",
-        )
-
-    # 2. Git hook bypass prohibition (--no-verify).
-    if re.search(r"\bgit\b[^;&|\n]*--no-verify(?:\s|$)", unquoted, re.IGNORECASE):
-        return (
-            "deny",
-            "GIT-HOOK BYPASS BLOCKED: 'git ... --no-verify' is strictly forbidden. "
-            "Fix the underlying verification failure instead of bypassing hooks.",
-        )
-
-    # 3. LIVE outgoing-commit GPG signature inspection before ANY `git push`!
-    if GIT_PUSH_PATTERN.search(unquoted):
-        target_dir = extract_git_target_dir(cmd, cwd)
-        repo_top = get_git_toplevel(target_dir) or target_dir
-        ok, offender, detail = inspect_outgoing_push_signatures(target_dir, cmd)
-        unsigned_map = dict(state.get("unsignedCommitsByRepo") or {})
-        if not ok:
-            if repo_top and os.path.isdir(repo_top):
-                unsigned_map[repo_top] = offender
-                state["unsignedCommitsByRepo"] = unsigned_map
-            return (
-                "deny",
-                f"UNSIGNED-COMMIT PUSH BLOCKED: {detail} STOP and ask the user to resolve GPG signing.",
-            )
-        # Reconcile cleared state on successful live outgoing check.
-        if repo_top and repo_top in unsigned_map:
-            unsigned_map.pop(repo_top, None)
-            state["unsignedCommitsByRepo"] = unsigned_map
-
-    # 4. Target-bound anti-tampering via shell commands (covers custom TWA_STATE_DB / PLUGIN_DATA / PLUGIN_ROOT).
+    # Target-bound anti-tampering via shell commands (covers custom TWA_STATE_DB / PLUGIN_DATA / PLUGIN_ROOT).
     state_db_path = get_state_db_path()
     state_markers = {state_db_path.name.lower(), str(state_db_path).lower(), str(state_db_path.parent).lower(), "enforcer_state.sqlite3"}
     cmd_lower = cmd.lower()
     if any(m and m in cmd_lower for m in state_markers) and any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
-        return (
-            "deny",
-            "ANTI-TAMPERING BLOCKED: Mutating or deleting the enforcement state database is unconditionally forbidden.",
-        )
+        return "ANTI-TAMPERING BLOCKED: Mutating or deleting the enforcement state database is unconditionally forbidden."
     plugin_root_lower = str(PLUGIN_ROOT).lower()
     touches_policy_shell = (
         plugin_root_lower in cmd_lower
@@ -1227,10 +1007,7 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
             n for n in protected_names if re.search(rf"(?<![a-z0-9_.-]){re.escape(n)}(?![a-z0-9_.-])", cmd_lower)
         ]
         if not mentioned:
-            return (
-                "deny",
-                "ANTI-TAMPERING BLOCKED: Shell mutation targeting protected plugin/config paths without an explicit authorized target file is forbidden.",
-            )
+            return "ANTI-TAMPERING BLOCKED: Shell mutation targeting protected plugin/config paths without an explicit authorized target file is forbidden."
         for name in mentioned:
             synthetic_path = (
                 str(Path.home() / ".gemini" / "config" / "config.json")
@@ -1239,14 +1016,11 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
             )
             if not is_policy_edit_authorized(user_input, synthetic_path, cwd):
                 return (
-                    "deny",
-                    f"ANTI-TAMPERING BLOCKED: Modifying '{name}' via shell requires explicit target-specific authorization.",
+                    f"ANTI-TAMPERING BLOCKED: Modifying '{name}' via shell requires "
+                    "explicit target-specific authorization."
                 )
 
-    # 5. Persistent Read-Only Audit Mode protection on shell commands:
-    #    - Explicit mutations (including output-file flags like --output) -> DENY
-    #    - Complete single-command safe read-only forms (no compound operators, no output flags) -> ALLOW
-    #    - Unknown general-purpose shell commands -> FORCE_ASK (always requires fresh user confirmation)
+    # Reject recognized mutations. Host permissions still apply to every other call.
     if state.get("authMode") == "READ_ONLY":
         cmd_tokens = safe_shell_tokens(cmd)
         has_output_flag = any(
@@ -1255,18 +1029,8 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
         )
         if has_output_flag or any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
             return (
-                "deny",
                 "READ-ONLY AUDIT LOCK: Persistent read-only mode is active. Mutating or file-writing shell "
-                "commands are blocked until the user explicitly authorizes code edits.",
-            )
-        is_safe_single = not SHELL_COMPOUND_PATTERN.search(unquoted) and any(
-            p.search(unquoted) for p in SAFE_READ_ONLY_SHELL_PATTERNS
-        )
-        if not is_safe_single:
-            return (
-                "force_ask",
-                "READ-ONLY AUDIT LOCK: Persistent read-only mode is active and this command cannot be "
-                "statically proven read-only. Explicit user approval is required to execute.",
+                "commands are blocked until the user explicitly authorizes code edits."
             )
 
     return None
@@ -1364,7 +1128,7 @@ def check_audit_loophole_write(target_path: str, args: dict[str, Any], state: di
 
 
 def check_test_bypass_write(target_path: str, args: dict[str, Any], state: dict[str, Any], cwd: str) -> str:
-    """Prompt user confirmation when introducing test-only bypass flags or unconditional skips under strict locks."""
+    """Return a fixed diagnostic tag without copying file contents into model instructions."""
     if not has_strict_fidelity_lock(state):
         return ""
     resolved = resolve_path(target_path, cwd)
@@ -1382,14 +1146,8 @@ def check_test_bypass_write(target_path: str, args: dict[str, Any], state: dict[
     if not written:
         return ""
     for label, pat in TEST_BYPASS_PATTERNS:
-        m = pat.search(written)
-        if m:
-            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:100]
-            return (
-                f"TEST-BYPASS GUARD ({label}): Edit to '{base}' introduces '{snippet}' while "
-                "FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Do not bypass production paths or unconditionally "
-                "disable regression tests without explicit user approval."
-            )
+        if pat.search(written):
+            return label
     return ""
 
 
@@ -1479,12 +1237,22 @@ def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], se
             text = ""
         if AUDIT_PASS_VERDICT_PATTERN.search(text):
             repo_key = repo_state_key(cwd) if cwd else repo_state_key(os.path.dirname(resolved_path))
-            aborted_map = dict(state.get("abortedAuditsByRepo") or {})
-            aborted_map.pop(repo_key, None)
-            state["abortedAuditsByRepo"] = aborted_map
-            active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
-            active_map.pop(repo_key, None)
-            state["activeAuditSubagentsByRepo"] = active_map
+            # The host exposes request roles, but no reliable child IDs in PostToolUse.
+            # Keep unlabelled reports compatible only for an unambiguous legacy audit.
+            labels = re.findall(r"^AUDIT_ROLE:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE)
+            groups = ("abortedAuditsByRepo", "activeAuditSubagentsByRepo")
+            count = sum(len(state.get(g, {}).get(repo_key, [])) for g in groups)
+            for group in groups:
+                audits = state.get(group, {})
+                entries = audits.get(repo_key, [])
+                for index, item in enumerate(entries):
+                    legacy_single = (not labels and count == 1 and not item.get("scoped")
+                                     and item.get("type") not in RELAY_TYPES)
+                    if legacy_single or labels == [item.get("role")]:
+                        entries.pop(index)
+                        break
+                if not entries:
+                    audits.pop(repo_key, None)
     state["incompleteAuditReports"] = incomplete
 
 
@@ -1496,8 +1264,8 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 "systemMessage": {
                     "systemMessage": (
                         "[Trustworthy Worker Enforcer Active] Lifecycle guards are active for persistent "
-                        "read-only locks, versioned direct-read Verify-Before-Write receipts, live outgoing "
-                        "git push GPG signature checks, target-bound anti-tampering, content-revision "
+                        "read-only locks, versioned direct-read Verify-Before-Write receipts, "
+                        "target-bound anti-tampering, content-revision "
                         "verification tracking, and pre-proposal self-audit checks. Obey rules/AGENTS.md."
                     )
                 }
@@ -1513,7 +1281,14 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
     compaction_detected, cp_step = detect_compaction_or_rotation(payload, state)
     sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
 
+    # Drain fixed, per-batch warnings once. A denied host operation may never run.
     notices: list[str] = []
+    if state.pop("packagingRequestedBeforeVerification", False):
+        notices.append("UNVERIFIED-PACKAGING GUARD: Packaging was requested with unresolved checks. "
+                       "Verify the final revision and resolve pending audits before distribution.")
+    for tag in state.pop("pendingTestWarnings", []):
+        if tag in {label for label, _ in TEST_BYPASS_PATTERNS}:
+            notices.append(f"TEST-BYPASS GUARD ({tag}): Review the proposed edit for weakened regression coverage.")
     if compaction_detected:
         notices.append(
             f"COMPACTION/ROTATION DETECTED (epoch {state['contextEpoch']}, step {cp_step}): "
@@ -1524,6 +1299,11 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
         reset_task_poll_tracker(state)
         auth_mode = update_authorization_mode(user_input, state)
         directives = extract_active_directives(user_input, auth_mode)
+        # A neutral continuation of a delegated batch retains its original constraints.
+        if re.fullmatch(r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*",
+                        user_input.strip(), re.IGNORECASE):
+            directives.extend(tag for tag in state.get("lockedDirectives", [])
+                              if tag != "READ_ONLY_AUDIT_LOCK" and tag not in directives)
         state["lockedDirectives"] = directives
         if directives:
             notices.append(
@@ -1536,10 +1316,6 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
             obligations.append("UNVERIFIED_WORKSPACE_EDITS")
         if int(state.get("lastCodeVerifyFailedSeq", 0)) > int(state.get("lastCodeVerifySeq", 0)):
             obligations.append("FAILED_VERIFICATION_UNRESOLVED")
-        unsigned_map = state.get("unsignedCommitsByRepo") or {}
-        if unsigned_map:
-            sample = next(iter(unsigned_map.values()))
-            obligations.append(f"UNSIGNED_HEAD_COMMIT({str(sample)[:12]})")
         if state.get("readOnlyViolation"):
             obligations.append("READ_ONLY_WORKSPACE_MUTATION_DETECTED")
         incomplete_audits = state.get("incompleteAuditReports") or {}
@@ -1584,6 +1360,27 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
     }
 
 
+RELAY_TYPES = {"claude-proxy", "opencodex-proxy"}
+
+
+def subagent_specs(args: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Normalize the host's Subagents array and legacy single-spec payloads."""
+    specs = args.get("Subagents", args.get("subagents", [args]))
+    if not isinstance(specs, list) or not specs:
+        raise ValueError("invoke_subagent requires a non-empty Subagents list")
+    result = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            raise ValueError("Invalid subagent specification")
+        kind = spec.get("TypeName") or spec.get("typeName") or spec.get("type_name")
+        prompt = spec.get("Prompt") or spec.get("prompt")
+        role = spec.get("Role") or spec.get("role") or ""
+        if not all(isinstance(x, str) and x.strip() for x in (kind, prompt)) or not isinstance(role, str):
+            raise ValueError("invoke_subagent requires non-empty TypeName and Prompt")
+        result.append((kind.strip().lower(), prompt.strip(), role.strip()))
+    return result
+
+
 def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     detect_compaction_or_rotation(payload, state)
     tool_call = payload.get("toolCall")
@@ -1601,26 +1398,20 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     update_authorization_mode(user_input, state)
 
     if tool_name in SUBAGENT_INVOKE_TOOLS:
-        type_name = str(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip().lower()
-        prompt_text = str(args.get("Prompt") or args.get("prompt") or "").strip()
-        if not type_name or not prompt_text:
-            return {
-                "decision": "deny",
-                "reason": "SCHEMA ERROR (fail-closed): invoke_subagent requires non-empty TypeName and Prompt.",
-            }
-        if state.get("authMode") == "READ_ONLY" and type_name not in READ_ONLY_SAFE_SUBAGENT_TYPES:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"READ-ONLY AUDIT LOCK: Persistent read-only mode is active. Launching write-capable "
-                    f"subagent type '{type_name}' is blocked; only {sorted(READ_ONLY_SAFE_SUBAGENT_TYPES)} are allowed."
-                ),
-            }
-        if has_strict_fidelity_lock(state):
-            loophole_err = check_audit_loophole_text(prompt_text, f"invoke_subagent({type_name})")
-            if loophole_err:
-                return {"decision": "deny", "reason": loophole_err}
-        if type_name not in READ_ONLY_SAFE_SUBAGENT_TYPES:
+        try:
+            specs = subagent_specs(args)
+        except ValueError as exc:
+            return {"decision": "deny", "reason": f"SCHEMA ERROR (fail-closed): {exc}."}
+        read_only = state.get("authMode") == "READ_ONLY"
+        for type_name, prompt_text, _ in specs:
+            if read_only and type_name not in READ_ONLY_SAFE_SUBAGENT_TYPES | RELAY_TYPES:
+                return {"decision": "deny", "reason": f"READ-ONLY AUDIT LOCK: blocked subagent '{type_name}'."}
+            if has_strict_fidelity_lock(state):
+                err = check_audit_loophole_text(prompt_text, f"invoke_subagent({type_name})")
+                if err:
+                    return {"decision": "deny", "reason": err}
+        # Retain workspace tracking for sandboxed shell relays, including in read-only mode.
+        if any(kind not in READ_ONLY_SAFE_SUBAGENT_TYPES for kind, _, _ in specs):
             repo_key = repo_state_key(cwd)
             baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
             if repo_key not in baselines:
@@ -1666,20 +1457,13 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         cmd = extract_command_line(args)
         if not cmd:
             return {"decision": "deny", "reason": "SCHEMA ERROR (fail-closed): run_command missing CommandLine."}
-        policy_hit = check_command_policy_bypass(cmd, user_input, state, cwd)
-        if policy_hit and policy_hit[0] == "deny":
-            return {"decision": "deny", "reason": policy_hit[1]}
-        if policy_hit is None and is_packaging_command(cmd):
-            pkg_reasons = collect_unverified_packaging_reasons(cwd, state)
-            if pkg_reasons:
-                policy_hit = (
-                    "force_ask",
-                    "UNVERIFIED-PACKAGING GUARD: Packaging/distribution command requested while unresolved "
-                    f"obligations exist ({'; '.join(pkg_reasons)}). Complete verification/audits first or confirm explicitly.",
-                )
+        denial = command_denial(cmd, user_input, state, cwd)
+        if denial:
+            return {"decision": "deny", "reason": denial}
+        if is_packaging_command(cmd) and collect_unverified_packaging_reasons(cwd, state):
+            state["packagingRequestedBeforeVerification"] = True
 
-        # Capture pre-execution content revision for BOTH `allow` AND `ask`/`force_ask` commands
-        # so that approved `force_ask` commands still get retrospective mutation detection!
+        # An allow decision delegates to AGY. Never override the user's permission policy.
         pre_digest, pre_complete = compute_workspace_revision(cwd)
         if pre_digest and tool_id:
             pending = dict(state.get("pendingShellPreRevisions") or {})
@@ -1689,8 +1473,6 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 pending = {k: pending[k] for k in keys}
             state["pendingShellPreRevisions"] = pending
 
-        if policy_hit:
-            return {"decision": policy_hit[0], "reason": policy_hit[1]}
         return {"decision": "allow"}
 
     if tool_name in EDIT_TOOLS or tool_name in WRITE_TOOLS:
@@ -1777,9 +1559,11 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 if err:
                     return {"decision": "deny", "reason": err}
 
-        bypass_err = check_test_bypass_write(target_path, args, state, cwd)
-        if bypass_err:
-            return {"decision": "force_ask", "reason": bypass_err}
+        warning = check_test_bypass_write(target_path, args, state, cwd)
+        if warning:
+            tags = state.setdefault("pendingTestWarnings", [])
+            if warning not in tags:
+                tags.append(warning)
 
     return {"decision": "allow"}
 
@@ -1847,23 +1631,25 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                     cur_list.append(base)
                 mod_map[repo_key] = cur_list[-50:]
                 state["modifiedExistingTestsByRepo"] = mod_map
-            if has_strict_fidelity_lock(state):
+            if has_strict_fidelity_lock(state) or state.get("abortedAuditsByRepo") or state.get("activeAuditSubagentsByRepo"):
                 record_audit_report_inspection(resolved, state, seq, cwd)
 
     elif tool_name in SUBAGENT_INVOKE_TOOLS and not error_text:
         reset_task_poll_tracker(state)
-        role = str(args.get("Role") or args.get("role") or "").strip()
-        type_name = str(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip().lower()
-        prompt_text = str(args.get("Prompt") or args.get("prompt") or "").strip()
         repo_key = repo_state_key(cwd)
-        if SUBAGENT_AUDIT_ROLE_PATTERN.search(role) or SUBAGENT_AUDIT_PROMPT_PATTERN.search(prompt_text):
-            active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
-            active_list = list(active_map.get(repo_key) or [])
-            active_list.append({"role": role or type_name, "type": type_name, "seq": seq})
-            active_map[repo_key] = active_list[-50:]
+        active_map = dict(state.get("activeAuditSubagentsByRepo") or {})
+        active_list = list(active_map.get(repo_key) or [])
+        for type_name, prompt_text, role in subagent_specs(args):
+            if SUBAGENT_AUDIT_ROLE_PATTERN.search(role) or SUBAGENT_AUDIT_PROMPT_PATTERN.search(prompt_text):
+                active_list.append({"role": role or type_name, "type": type_name, "seq": seq})
+            if SUBAGENT_FIXER_ROLE_PATTERN.search(role):
+                state["recentFixerSubagentCount"] = int(state.get("recentFixerSubagentCount", 0)) + 1
+        if len(active_list) > 1:
+            for entry in active_list:
+                entry["scoped"] = True
+        if active_list:
+            active_map[repo_key] = active_list
             state["activeAuditSubagentsByRepo"] = active_map
-        if SUBAGENT_FIXER_ROLE_PATTERN.search(role):
-            state["recentFixerSubagentCount"] = int(state.get("recentFixerSubagentCount", 0)) + 1
 
     elif tool_name in SUBAGENT_MANAGE_TOOLS and not error_text:
         action = str(args.get("Action") or args.get("action") or "").strip().lower()
@@ -1875,20 +1661,11 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             if active_list:
                 aborted_map = dict(state.get("abortedAuditsByRepo") or {})
                 aborted_list = list(aborted_map.get(repo_key) or [])
-                if action == "kill_all":
-                    aborted_list.extend(active_list)
-                    active_map.pop(repo_key, None)
-                else:
-                    ids = args.get("ConversationIds") or args.get("conversationIds")
-                    kill_count = len(ids) if isinstance(ids, list) and ids else 1
-                    killed = active_list[:kill_count]
-                    remaining = active_list[kill_count:]
-                    aborted_list.extend(killed)
-                    if remaining:
-                        active_map[repo_key] = remaining
-                    else:
-                        active_map.pop(repo_key, None)
-                aborted_map[repo_key] = aborted_list[-50:]
+                # Launch order cannot identify the target of a partial kill. Reconcile
+                # all possibly affected audits with individual reports, including live ones.
+                aborted_list.extend(active_list)
+                active_map.pop(repo_key, None)
+                aborted_map[repo_key] = aborted_list
                 state["abortedAuditsByRepo"] = aborted_map
                 state["activeAuditSubagentsByRepo"] = active_map
 
@@ -1925,56 +1702,19 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["readOnlyViolation"] = f"Shell command mutated workspace content during READ_ONLY mode (seq={seq})."
         sync_subagent_workspace_mutation(cwd, state, seq)
 
-        # 2. Positive GPG signature audit per repository after commit-creating git commands (NEVER matches verify-commit!).
-        if not error_text and GIT_COMMIT_CREATING_PATTERN.search(unquoted):
-            target_dir = extract_git_target_dir(cmd, cwd)
-            repo_top = get_git_toplevel(target_dir) or target_dir
-            sig_info = inspect_commit_gpg_signature(target_dir, "HEAD")
-            unsigned_map = dict(state.get("unsignedCommitsByRepo") or {})
-            if sig_info is None:
-                # Persisted indeterminate obligation if git repo exists but signature audit failed.
-                if repo_top and get_git_toplevel(target_dir):
-                    unsigned_map[repo_top] = "INDETERMINATE"
-                    state["unsignedCommitsByRepo"] = unsigned_map
-            else:
-                if sig_info["status"] in {"G", "U"}:
-                    unsigned_map.pop(repo_top, None)
-                    evidence = list(state.get("verificationEvidence") or [])
-                    evidence.append(
-                        {
-                            "seq": seq,
-                            "kind": "git_signature",
-                            "status": "PASS",
-                            "repo": repo_top,
-                            "commit": sig_info["commit"],
-                            "gpgStatus": sig_info["status"],
-                        }
-                    )
-                    state["verificationEvidence"] = evidence[-50:]
-                else:
-                    unsigned_map[repo_top] = sig_info["commit"]
-                state["unsignedCommitsByRepo"] = unsigned_map
-
-        # 3. Typed verification execution accounting (git verify-commit NEVER clears code verification).
-        if not error_text and has_strict_fidelity_lock(state):
+        # Inspect candidate audit outputs before accounting for verification commands.
+        if not error_text and (has_strict_fidelity_lock(state) or state.get("abortedAuditsByRepo") or state.get("activeAuditSubagentsByRepo")):
             for out_report in extract_command_output_report_paths(cmd, cwd):
                 record_audit_report_inspection(out_report, state, seq, cwd)
 
         verify_kind = classify_verification_command(cmd)
-        if verify_kind == "git_signature":
-            if not error_text:
-                target_dir = extract_git_target_dir(cmd, cwd)
-                repo_top = get_git_toplevel(target_dir) or target_dir
-                sig_info = inspect_commit_gpg_signature(target_dir, "HEAD")
-                if sig_info and sig_info["status"] in {"G", "U"}:
-                    unsigned_map = dict(state.get("unsignedCommitsByRepo") or {})
-                    unsigned_map.pop(repo_top, None)
-                    state["unsignedCommitsByRepo"] = unsigned_map
-        elif verify_kind in {"test_suite", "build_only"}:
+        if verify_kind in {"test_suite", "build_only"}:
             evidence = list(state.get("verificationEvidence") or [])
             repo_key = repo_state_key(cwd)
             if error_text:
                 state["lastCodeVerifyFailedSeq"] = seq
+                if verify_kind == "test_suite":
+                    state["failedTestsPending"] = True
                 state["consecutiveFailedVerifies"] = int(state.get("consecutiveFailedVerifies", 0)) + 1
                 evidence.append(
                     {
@@ -1986,7 +1726,8 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                         "error": error_text[:200],
                     }
                 )
-            elif verify_kind == "build_only" and has_strict_fidelity_lock(state):
+            elif verify_kind == "build_only" and (has_strict_fidelity_lock(state)
+                                                 or state.get("failedTestsPending")):
                 state["lastBuildOnlyVerifySeq"] = seq
                 state["lastCodeVerifyKind"] = "build_only"
                 evidence.append(
@@ -2006,6 +1747,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["lastVerifiedRevisionComplete"] = post_complete
                 state["consecutiveFailedVerifies"] = 0
                 if verify_kind == "test_suite":
+                    state["failedTestsPending"] = False
                     state["recentFixerSubagentCount"] = 0
                 baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
                 baselines.pop(repo_key, None)
@@ -2038,18 +1780,6 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
     cwd = str(payload.get("cwd") or "")
     repo_key = repo_state_key(cwd)
     sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
-
-    # 1. Unsigned / indeterminate commit governance block (per-repo).
-    unsigned_map = state.get("unsignedCommitsByRepo") or {}
-    if unsigned_map and not BLOCKER_OR_FAIL_PATTERN.search(assistant_text):
-        sample_commit = str(next(iter(unsigned_map.values())))
-        return {
-            "decision": "continue",
-            "reason": (
-                f"UNSIGNED-COMMIT GOVERNANCE BLOCK: Repository HEAD ({sample_commit[:12]}) lacks a verified GPG "
-                "signature. Stop and report the exact signing failure to the user instead of claiming completion."
-            ),
-        }
 
     # 2. Read-only mutation detected via shell execution.
     if state.get("readOnlyViolation") and not BLOCKER_OR_FAIL_PATTERN.search(assistant_text):
