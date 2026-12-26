@@ -7,7 +7,7 @@ Each test below corresponds directly to asserted behaviors:
   2. Strict protojson camelCase output shapes (zero unrecognized keys; optional defaults omitted).
   3. Registered shell command execution from `hooks.json` with UTF-8 BOM + Unicode and `PLUGIN_DATA`.
   4. Handler-level fail-closed behavior on malformed JSON, missing tool args, and Stop termination-reason safety.
-  5. Live outgoing `git push` GPG signature checks (unsigned HEAD & multi-commit outgoing history) and `-C` vs `-c`.
+  5. Retirement of legacy signing obligations.
   6. Persistent Read-Only Audit Mode: negated ("Do not apply the fix"), quoted, explanatory, and generic
      continuation inputs keep READ_ONLY; complete safe forms allow, `git branch foo`/`git add` deny, unknown
      shell escalates to `force_ask` AND still records pre-revision snapshot for retrospective mutation detection.
@@ -232,49 +232,13 @@ class TestMechanicalHooks(unittest.TestCase):
         )
         self.assertEqual(out1, {})
 
-    def test_live_git_push_signature_check_and_case_sensitive_git_C(self) -> None:
-        for bad_cmd in (
-            "git commit --no-gpg-sign -m test",
-            "git -c commit.gpgsign=false commit -m x",
-            "git push --no-verify origin main",
-        ):
-            res = run_hook(
-                self.base_payload("PreToolUse", toolCall={"id": "1", "name": "run_command", "args": {"CommandLine": bad_cmd}}),
-                plugin_data=self.plugin_data,
-            )
-            self.assertEqual(res["decision"], "deny", f"Expected deny for: {bad_cmd}")
-
-        self.assertEqual(
-            run_hook(
-                self.base_payload("PreToolUse", toolCall={"id": "2", "name": "run_command", "args": {"CommandLine": 'git commit -S -m "Block --no-gpg-sign and --no-verify"'}}),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
-        )
-
-        # Real repo with unsigned commit (no prior PostToolUse!) + `-c` flag must NOT confuse `-C`.
-        self.init_git_repo()
-        (self.workspace / "a.py").write_text("x = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "a.py"], cwd=str(self.workspace), check=True)
-        subprocess.run(["git", "commit", "-m", "unsigned test"], cwd=str(self.workspace), check=True, capture_output=True)
-
-        deny_push_live = run_hook(
-            self.base_payload("PreToolUse", toolCall={"id": "3", "name": "run_command", "args": {"CommandLine": 'git -c push.default=simple push "origin" "main:main"'}}),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(deny_push_live["decision"], "deny")
-        self.assertIn("UNSIGNED-COMMIT PUSH BLOCKED", deny_push_live["reason"])
-        self.assertIn("has GPG status 'N'", deny_push_live["reason"])
-
-        self.append_transcript(
-            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Committed successfully."}
-        )
-        stop_unsigned = run_hook(
-            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(stop_unsigned["decision"], "continue")
-        self.assertIn("UNSIGNED-COMMIT GOVERNANCE BLOCK", stop_unsigned["reason"])
+    def test_no_signing_obligations(self) -> None:
+        for cmd in ("git commit -m example", "git push origin main", "git commit --no-gpg-sign -m example"):
+            call = {"id": "example", "name": "run_command", "args": {"CommandLine": cmd}}
+            pre = run_hook(self.base_payload("PreToolUse", toolCall=call), plugin_data=self.plugin_data)
+            self.assertEqual(pre["decision"], "allow")
+            run_hook(self.base_payload("PostToolUse", toolCall=call), plugin_data=self.plugin_data)
+        self.assertEqual(run_hook(self.base_payload("Stop"), plugin_data=self.plugin_data)["decision"], "allow")
 
     def test_verify_before_write_provenance_freshness_checkpoint_and_rotation(self) -> None:
         target = self.workspace / "app.py"
@@ -501,7 +465,7 @@ class TestMechanicalHooks(unittest.TestCase):
         run_hook(self.base_payload("PostToolUse", toolCall={"id": "id-b", "name": "run_command", "args": {"CommandLine": "python mutate_untracked.py"}}), plugin_data=self.plugin_data)
         run_hook(self.base_payload("PostToolUse", toolCall={"id": "id-a", "name": "run_command", "args": {"CommandLine": "python noop.py"}}), plugin_data=self.plugin_data)
 
-        # 4. Informational commands MUST NOT clear code verification (and git verify-commit must NOT trigger commit-creating regex!)
+        # 4. Informational commands MUST NOT clear code verification
         for info_cmd in (
             "python -m unittest --help",
             "pytest --version",
@@ -513,7 +477,7 @@ class TestMechanicalHooks(unittest.TestCase):
         ):
             run_hook(self.base_payload("PostToolUse", toolCall={"id": f"inf-{info_cmd[:8]}", "name": "run_command", "args": {"CommandLine": info_cmd}}), plugin_data=self.plugin_data)
 
-        # Assert EXACT Stop reason is UNVERIFIED-EDIT STOP BLOCK (NOT unsigned-commit governance!).
+        # Assert EXACT Stop reason is UNVERIFIED-EDIT STOP BLOCK.
         self.append_transcript({"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "수정을 완료했습니다."})
         stop_unverified = run_hook(
             self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
@@ -710,29 +674,6 @@ class TestMechanicalHooks(unittest.TestCase):
                 },
             ),
             plugin_data=self.plugin_data,
-        )
-        self.assertEqual(
-            run_hook(
-                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
-        )
-
-    def test_unexpanded_shell_var_push_denied_without_ghost_obligation(self) -> None:
-        # `git -C $repo push` MUST still fail-closed deny on push, without creating a permanent ghost key.
-        deny_var_push = run_hook(
-            self.base_payload(
-                "PreToolUse",
-                toolCall={"id": "gp-1", "name": "run_command", "args": {"CommandLine": "git -C $repo push origin main"}},
-            ),
-            plugin_data=self.plugin_data,
-        )
-        self.assertEqual(deny_var_push["decision"], "deny")
-        self.assertIn("UNSIGNED-COMMIT PUSH BLOCKED", deny_var_push["reason"])
-
-        self.append_transcript(
-            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Checking status."}
         )
         self.assertEqual(
             run_hook(
@@ -1107,7 +1048,7 @@ class TestMechanicalHooks(unittest.TestCase):
             "lastVerifiedRevision": "",
             "lastVerifiedRevisionComplete": False,
             "pendingShellPreRevisions": {},
-            "unsignedCommitsByRepo": {},
+            "unsignedCommitsByRepo": {str(self.workspace): "obsolete"},
             "incompleteAuditReports": {},
             "readOnlyViolation": "",
             "lockedDirectives": [],
@@ -1130,6 +1071,7 @@ class TestMechanicalHooks(unittest.TestCase):
         ver = conn.execute("SELECT schema_version FROM conversation_state WHERE conversation_id = ?", (self.conv_id,)).fetchone()[0]
         conn.close()
         self.assertEqual(ver, 6)
+        self.assertNotIn("UNSIGNED", json.dumps(run_hook(self.base_payload("PreInvocation", invocationNum=0), plugin_data=self.plugin_data)))
 
         # 6x rereads + 3x failed verifies + 3x fixer subagents -> CHURN_ALERT
         big = self.workspace / "big.py"

@@ -2,14 +2,34 @@
 
 A universal, domain-agnostic **Antigravity plugin** (always-on rules + cognitive audit skill + mechanical lifecycle hooks) designed to eliminate recurring autonomous-agent failure modes—especially **acknowledging rules in prose while silently bypassing them in execution**.
 
+## AGY swarm delegation
+
+Explicitly assign `claude-proxy` for an Anthropic model or `opencodex-proxy` for an OpenAI model. Both are [custom Antigravity subagents](https://antigravity.google/docs/subagents/) using the Flash tier. Ordinary delegation is unchanged. After installing the plugin, check the two entries with `agy agents`. See the [coordinator instructions](skills/swarm-proxy/SKILL.md) for a mixed batch.
+
+Example request to the coordinator
+
+> Use swarm-proxy. Have claude-proxy with sonnet review the API contract, and opencodex-proxy with my selected OpenAI model check the consumer. Keep inputs separate. Verify both receipts and compare the answers before proposing a patch.
+
+Sign in to [Claude CLI](https://code.claude.com/docs/en/cli-reference) beforehand or point `TWA_CLAUDE_BIN` at the executable. For OpenAI, use an already running OpenCodex server. The default chat endpoint is `http://127.0.0.1:10100/v1/chat/completions`. Set `TWA_OPENCODEX_URL` and optionally `TWA_OPENCODEX_API_KEY` in the worker environment. Configure an exact target route and disable upstream fallback. The legacy Astra skill keeps its own settings.
+
+A coordinator writes one JSON packet per assignment outside the source tree. Only the approved prompt goes to the target. A provider call may incur charges. Example commands from the plugin root, given an approved packet at the indicated path
+
+```sh
+python skills/swarm-proxy/scripts/relay.py run --provider claude --packet "<artifacts>/A.json"
+python skills/swarm-proxy/scripts/relay.py verify --provider claude --packet "<artifacts>/A.json" --receipt "<returned digest>"
+```
+
+`run` reserves a new result directory before calling the model. A success stores the unmodified text in `A.json.result/answer.md` and metadata in `receipt.json`. The worker sends the one-line receipt to the coordinator. `verify` runs offline. A failed reservation remains in place to avoid duplicate calls.
+
+The relay-only role is a behavioral instruction. AGY still grants a sandboxed shell for the helper. Keep the host's permissions in place. A valid digest checks consistency with a retained receipt. It cannot prove which model an upstream proxy used or that the answer is correct.
+
 ## Honest Enforcement Matrix
 
 This plugin separates what is **mechanically enforced** at the hook handler level from what is **host-bounded** or **protocol-governed**—explicitly disclosing Antigravity's documented host boundaries (`hooks.md`):
 
 | Invariant / Guard | Enforcement Tier | Runtime Mechanism & Boundary |
 | :--- | :--- | :--- |
-| **GPG bypass flags (`--no-gpg-sign`, `commit.gpgsign=false`), `git --no-verify`** | `MECHANICALLY_ENFORCED` (handler-level) | `PreToolUse` quote-aware deny on recognized bypass flags |
-| **Live outgoing `git push` GPG check & per-repo commit audit** | `MECHANICALLY_ENFORCED` (handler-level) | `PreToolUse` enumerates outgoing commits for recognized `git push` commands and requires GPG status `G`/`U` (denying unsigned/indeterminate commits and reconciling per-repo state); `PostToolUse` audits commit-creating git commands |
+| **Designated swarm proxies** | `PROSE_AND_SKILL_PROTOCOL` + helper checks | Flash workers transport prepared packets to Claude CLI or OpenCodex. The helper checks request routing, result identity and content hashes. The coordinator checks the answer. |
 | **Target-bound anti-tampering (state DB, plugin config, plugin source)** | `MECHANICALLY_ENFORCED` (handler-level) | Direct file tools & recognized shell mutations cannot edit the SQLite state DB; `config.json` and plugin files require explicit file-specific affirmative user authorization (no package-wide wildcard or negated wording) |
 | **Persistent Read-Only Audit Mode** | `MECHANICALLY_ENFORCED` (handler-level) | `READ_ONLY` persists across neutral follow-ups, generic continuations, questions, quotes, and negated instructions until explicit affirmative write authorization; denies recognized mutating shell commands (including `git add`) and write-capable subagents (`invoke_subagent` outside `research`/`browser`), auto-allows only complete single-command safe read-only forms, escalates unknown shell commands via `force_ask`, and captures pre-execution snapshots for retrospective git content-diff detection |
 | **Subagent governance & `manage_task` polling-loop guard** | `MECHANICALLY_ENFORCED` + `HOST_BOUNDED` | `PreToolUse`/`PostToolUse` on `invoke_subagent`, `manage_subagents`, and `manage_task`: denies audit-loophole prompt clauses under strict locks, tracks writer-subagent workspace mutations via baseline revision digests, records repo-scoped `abortedAuditsByRepo` on `kill`/`kill_all` (blocking completion claims via `ABORTED-AUDIT STOP BLOCK`), and denies consecutive `manage_task("status"/"list")` polling turns without intervening productive work |
@@ -20,7 +40,7 @@ This plugin separates what is **mechanically enforced** at the hook handler leve
 | **Semantic baseline equivalence, cross-boundary contract parity, target-environment schema parity & Stage-2 audit quality** | `PROSE_AND_SKILL_PROTOCOL` | Always-on `rules/AGENTS.md` + `epistemic-execution-audit` skill protocol (zero-omission transitive audits, paired producer/consumer boundary checks, production-path test parity, default/upgraded persisted-state verification, exception-first reporting, inline localized patches, upfront trust-boundary exclusions, conditional Meta-Auditor adjudication, and single-pass tool-call batching) |
 
 > **Requirements & Language Note**: Requires Python 3.9+ with stdlib SQLite 3.24+ (UPSERT support). State locks, versioned file receipts, content-based workspace revision digests, SQLite transactions, and live GPG signature audits are 100% language-independent. Natural-language directive detection (read-only lock, fidelity tags, self-audit markers) currently includes English and Korean patterns.
-
+> Requires Python 3.9+ and SQLite 3.24+. English and Korean directive patterns are supported. Only designated relay assignments need their respective provider.
 ## Plugin Structure
 
 ```text
@@ -30,7 +50,13 @@ trustworthy-worker-agent/
 ├── rules/
 │   └── AGENTS.md                                 # Always-on consolidated policy (< 24 KB)
 ├── skills/
-│   ├── epistemic-execution-audit/
+├── agents/
+│   ├── claude-proxy.md                           # Flash relay to Anthropic through Claude CLI
+│   └── opencodex-proxy.md                        # Flash relay to OpenAI through OpenCodex
+├── skills/
+│   ├── swarm-proxy/
+│   │   ├── SKILL.md                              # Coordinator and transport contract
+│   │   └── scripts/relay.py                      # One-shot run and offline verification
 │   │   ├── SKILL.md                              # 7-step cognitive & execution audit protocol
 │   │   └── references/
 │   │       ├── anti_bypass_rubric.md             # Taxonomy of agent self-deception & rejection triggers
@@ -44,7 +70,8 @@ trustworthy-worker-agent/
 ├── hooks/
 │   └── enforce_trustworthy_worker.py             # Zero-dependency Python 3 + SQLite mechanical enforcer
 └── tests/
-    └── test_hooks_and_generalization.py          # Automated schema, concurrency, git, and hygiene test suite
+    ├── test_hooks_and_generalization.py          # Lifecycle and workspace checks
+    └── test_swarm_proxy.py                       # Offline relay, concurrency and mixed-agent tests
 ```
 
 ## Installation
