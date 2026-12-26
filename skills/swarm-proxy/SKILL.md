@@ -64,8 +64,8 @@ For each accepted audit, write a coordinator report in the artifact directory wi
 verification. A partial cancellation may flag all concurrent audits because the host
 does not reliably map child IDs to their roles. Reconcile them individually.
 
-Wait for completion notifications. A read-only lock can require approval for shell-backed
-delegation. Preserve the lock. Never retry a blocked assignment via another worker.
+Wait for completion notifications. AGY's normal permissions apply to shell-backed
+delegation. Preserve any read-only lock. Never retry a blocked assignment via another worker.
 The coordinator independently checks the JSON receipt using the original path and provider:
 
 ```sh

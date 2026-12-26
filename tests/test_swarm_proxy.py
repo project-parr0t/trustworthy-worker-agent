@@ -221,7 +221,7 @@ class HostTests(unittest.TestCase):
                     self.assertNotIn("ABORTED_AUDITS", summary)
             for invalid in ([], [specs[0], None], [specs[0], {"TypeName": "self"}]):
                 self.assertEqual(dispatch(invalid)["decision"], "deny")
-            self.assertEqual(dispatch(specs, prompt="Read-only review")["decision"], "force_ask")
+            self.assertEqual(dispatch(specs, prompt="Read-only review"), {"decision": "allow"})
             self.assertEqual(dispatch(specs + [{"TypeName": "self", "Prompt": "Edit"}])["decision"], "deny")
 
     def test_review_only_and_neutral_resumption(self):

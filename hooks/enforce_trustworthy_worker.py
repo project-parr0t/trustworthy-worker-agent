@@ -13,9 +13,8 @@ using ACID transactional SQLite state stored in PLUGIN_DATA (or user-private sta
         or shell tools; config.json & plugin source files require explicit file-specific
         affirmative authorization with no negation)
       * Persistent Read-Only Audit Mode (quoted/negated/explanatory/continuation text never
-        unlocks; denies mutating shell commands including `git add`; auto-allows only complete
-        single-command safe read-only forms; escalates unknown commands via `force_ask` while
-        still capturing pre-execution content-revision snapshots)
+        unlocks, recognized mutations are denied, other calls retain host permission checks
+        and pre-execution content snapshots).
       * Verify-Before-Write (strict `direct_read` provenance with valid SHA-256 + mtimeNs + size
         freshness check bound to current context epoch; mutations invalidate prior read receipts)
       * Strict tool argument schema validation (missing target/command fails closed)
@@ -134,19 +133,6 @@ MUTATING_SHELL_PATTERNS = [
     re.compile(r"\bsed\s+-i\b", re.IGNORECASE),
     re.compile(r"(?:^|[^0-9&])>>?(?!=)\s*\S+"),
     re.compile(r"\btee\s+", re.IGNORECASE),
-]
-
-# Shell chaining / redirection / command-substitution tokens disallowed in single-command safe allowlist.
-SHELL_COMPOUND_PATTERN = re.compile(r"(?:[;&|<>`]|\$\()")
-
-# Conservative allowlist of COMPLETE single-command read-only forms (no compound operators, no output flags).
-SAFE_READ_ONLY_SHELL_PATTERNS = [
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*(?:status|log|show|rev-parse|verify-commit|ls-files|grep|describe)(?:\s+[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*diff(?:\s+(?!.*--output\b)[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*branch(?:\s+(?:--list|-l|-a|--all|-r|--remotes|-v|-vv))*\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*remote(?:\s+-v)?\s*$"),
-    re.compile(r"^\s*git\s+(?:-[Cc]\s+\S+\s+)*tag\s+(?:-l|--list)(?:\s+[^<>|;&`]+)?\s*$"),
-    re.compile(r"^\s*(?:ls|dir|pwd|cat|type|head|tail|wc|rg|grep|findstr|where|which|file|stat|Get-ChildItem|Get-Content|Select-String|Get-Location)(?:\s+[^<>|;&`]+)?\s*$", re.IGNORECASE),
 ]
 
 # Informational/non-verifying flags: case-sensitive for `-V`/`-h` so lowercase `-v` (verbose) is PRESERVED!
@@ -1000,8 +986,8 @@ def collect_unverified_packaging_reasons(cwd: str, state: dict[str, Any]) -> lis
     return reasons
 
 
-def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> tuple[str, str] | None:
-    """Return (decision, reason) if command must be denied or escalated, else None."""
+def command_denial(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> str | None:
+    """Return a hard denial reason, or defer to normal host policy."""
     unquoted = strip_quoted_segments(cmd)
 
     # Target-bound anti-tampering via shell commands (covers custom TWA_STATE_DB / PLUGIN_DATA / PLUGIN_ROOT).
@@ -1009,10 +995,7 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
     state_markers = {state_db_path.name.lower(), str(state_db_path).lower(), str(state_db_path.parent).lower(), "enforcer_state.sqlite3"}
     cmd_lower = cmd.lower()
     if any(m and m in cmd_lower for m in state_markers) and any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
-        return (
-            "deny",
-            "ANTI-TAMPERING BLOCKED: Mutating or deleting the enforcement state database is unconditionally forbidden.",
-        )
+        return "ANTI-TAMPERING BLOCKED: Mutating or deleting the enforcement state database is unconditionally forbidden."
     plugin_root_lower = str(PLUGIN_ROOT).lower()
     touches_policy_shell = (
         plugin_root_lower in cmd_lower
@@ -1024,10 +1007,7 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
             n for n in protected_names if re.search(rf"(?<![a-z0-9_.-]){re.escape(n)}(?![a-z0-9_.-])", cmd_lower)
         ]
         if not mentioned:
-            return (
-                "deny",
-                "ANTI-TAMPERING BLOCKED: Shell mutation targeting protected plugin/config paths without an explicit authorized target file is forbidden.",
-            )
+            return "ANTI-TAMPERING BLOCKED: Shell mutation targeting protected plugin/config paths without an explicit authorized target file is forbidden."
         for name in mentioned:
             synthetic_path = (
                 str(Path.home() / ".gemini" / "config" / "config.json")
@@ -1036,14 +1016,11 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
             )
             if not is_policy_edit_authorized(user_input, synthetic_path, cwd):
                 return (
-                    "deny",
-                    f"ANTI-TAMPERING BLOCKED: Modifying '{name}' via shell requires explicit target-specific authorization.",
+                    f"ANTI-TAMPERING BLOCKED: Modifying '{name}' via shell requires "
+                    "explicit target-specific authorization."
                 )
 
-    # Persistent Read-Only Audit Mode protection on shell commands:
-    #    - Explicit mutations (including output-file flags like --output) -> DENY
-    #    - Complete single-command safe read-only forms (no compound operators, no output flags) -> ALLOW
-    #    - Unknown general-purpose shell commands -> FORCE_ASK (always requires fresh user confirmation)
+    # Reject recognized mutations. Host permissions still apply to every other call.
     if state.get("authMode") == "READ_ONLY":
         cmd_tokens = safe_shell_tokens(cmd)
         has_output_flag = any(
@@ -1052,18 +1029,8 @@ def check_command_policy_bypass(cmd: str, user_input: str, state: dict[str, Any]
         )
         if has_output_flag or any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
             return (
-                "deny",
                 "READ-ONLY AUDIT LOCK: Persistent read-only mode is active. Mutating or file-writing shell "
-                "commands are blocked until the user explicitly authorizes code edits.",
-            )
-        is_safe_single = not SHELL_COMPOUND_PATTERN.search(unquoted) and any(
-            p.search(unquoted) for p in SAFE_READ_ONLY_SHELL_PATTERNS
-        )
-        if not is_safe_single:
-            return (
-                "force_ask",
-                "READ-ONLY AUDIT LOCK: Persistent read-only mode is active and this command cannot be "
-                "statically proven read-only. Explicit user approval is required to execute.",
+                "commands are blocked until the user explicitly authorizes code edits."
             )
 
     return None
@@ -1161,7 +1128,7 @@ def check_audit_loophole_write(target_path: str, args: dict[str, Any], state: di
 
 
 def check_test_bypass_write(target_path: str, args: dict[str, Any], state: dict[str, Any], cwd: str) -> str:
-    """Prompt user confirmation when introducing test-only bypass flags or unconditional skips under strict locks."""
+    """Return a fixed diagnostic tag without copying file contents into model instructions."""
     if not has_strict_fidelity_lock(state):
         return ""
     resolved = resolve_path(target_path, cwd)
@@ -1179,14 +1146,8 @@ def check_test_bypass_write(target_path: str, args: dict[str, Any], state: dict[
     if not written:
         return ""
     for label, pat in TEST_BYPASS_PATTERNS:
-        m = pat.search(written)
-        if m:
-            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:100]
-            return (
-                f"TEST-BYPASS GUARD ({label}): Edit to '{base}' introduces '{snippet}' while "
-                "FIDELITY_LOCK/EXHAUSTIVE_SCOPE is active. Do not bypass production paths or unconditionally "
-                "disable regression tests without explicit user approval."
-            )
+        if pat.search(written):
+            return label
     return ""
 
 
@@ -1320,7 +1281,14 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
     compaction_detected, cp_step = detect_compaction_or_rotation(payload, state)
     sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
 
+    # Drain fixed, per-batch warnings once. A denied host operation may never run.
     notices: list[str] = []
+    if state.pop("packagingRequestedBeforeVerification", False):
+        notices.append("UNVERIFIED-PACKAGING GUARD: Packaging was requested with unresolved checks. "
+                       "Verify the final revision and resolve pending audits before distribution.")
+    for tag in state.pop("pendingTestWarnings", []):
+        if tag in {label for label, _ in TEST_BYPASS_PATTERNS}:
+            notices.append(f"TEST-BYPASS GUARD ({tag}): Review the proposed edit for weakened regression coverage.")
     if compaction_detected:
         notices.append(
             f"COMPACTION/ROTATION DETECTED (epoch {state['contextEpoch']}, step {cp_step}): "
@@ -1442,8 +1410,7 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 err = check_audit_loophole_text(prompt_text, f"invoke_subagent({type_name})")
                 if err:
                     return {"decision": "deny", "reason": err}
-        # A sandboxed shell is still a shell. Never grant implicit read-only trust to a relay.
-        needs_approval = read_only and any(kind in RELAY_TYPES for kind, _, _ in specs)
+        # Retain workspace tracking for sandboxed shell relays, including in read-only mode.
         if any(kind not in READ_ONLY_SAFE_SUBAGENT_TYPES for kind, _, _ in specs):
             repo_key = repo_state_key(cwd)
             baselines = dict(state.get("writerSubagentBaselineByRepo") or {})
@@ -1456,8 +1423,6 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                         "seq": int(state.get("seq", 0)),
                     }
                     state["writerSubagentBaselineByRepo"] = baselines
-        if needs_approval:
-            return {"decision": "force_ask", "reason": "READ-ONLY AUDIT LOCK: confirm shell-backed relay and approved packet transfer."}
         return {"decision": "allow"}
 
     if tool_name in SUBAGENT_MANAGE_TOOLS:
@@ -1492,20 +1457,13 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         cmd = extract_command_line(args)
         if not cmd:
             return {"decision": "deny", "reason": "SCHEMA ERROR (fail-closed): run_command missing CommandLine."}
-        policy_hit = check_command_policy_bypass(cmd, user_input, state, cwd)
-        if policy_hit and policy_hit[0] == "deny":
-            return {"decision": "deny", "reason": policy_hit[1]}
-        if policy_hit is None and is_packaging_command(cmd):
-            pkg_reasons = collect_unverified_packaging_reasons(cwd, state)
-            if pkg_reasons:
-                policy_hit = (
-                    "force_ask",
-                    "UNVERIFIED-PACKAGING GUARD: Packaging/distribution command requested while unresolved "
-                    f"obligations exist ({'; '.join(pkg_reasons)}). Complete verification/audits first or confirm explicitly.",
-                )
+        denial = command_denial(cmd, user_input, state, cwd)
+        if denial:
+            return {"decision": "deny", "reason": denial}
+        if is_packaging_command(cmd) and collect_unverified_packaging_reasons(cwd, state):
+            state["packagingRequestedBeforeVerification"] = True
 
-        # Capture pre-execution content revision for BOTH `allow` AND `ask`/`force_ask` commands
-        # so that approved `force_ask` commands still get retrospective mutation detection!
+        # An allow decision delegates to AGY. Never override the user's permission policy.
         pre_digest, pre_complete = compute_workspace_revision(cwd)
         if pre_digest and tool_id:
             pending = dict(state.get("pendingShellPreRevisions") or {})
@@ -1515,8 +1473,6 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 pending = {k: pending[k] for k in keys}
             state["pendingShellPreRevisions"] = pending
 
-        if policy_hit:
-            return {"decision": policy_hit[0], "reason": policy_hit[1]}
         return {"decision": "allow"}
 
     if tool_name in EDIT_TOOLS or tool_name in WRITE_TOOLS:
@@ -1603,9 +1559,11 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
                 if err:
                     return {"decision": "deny", "reason": err}
 
-        bypass_err = check_test_bypass_write(target_path, args, state, cwd)
-        if bypass_err:
-            return {"decision": "force_ask", "reason": bypass_err}
+        warning = check_test_bypass_write(target_path, args, state, cwd)
+        if warning:
+            tags = state.setdefault("pendingTestWarnings", [])
+            if warning not in tags:
+                tags.append(warning)
 
     return {"decision": "allow"}
 
