@@ -2,6 +2,29 @@
 
 A universal, domain-agnostic **Antigravity plugin** (always-on rules + cognitive audit skill + mechanical lifecycle hooks) designed to eliminate recurring autonomous-agent failure modes—especially **acknowledging rules in prose while silently bypassing them in execution**.
 
+## Prepare a team
+
+The [always-on rule](rules/prepare-delegation.md) loads
+[trustworthy-prepare](skills/trustworthy-prepare/SKILL.md) for a new user task,
+a user-requested subagent pipeline rebuild, or an explicit invocation.
+Adding or replacing a member mid-task does not rerun it.
+
+> Use trustworthy-prepare to plan changes across three packages. Keep at most
+> three subagents active, including monitoring. Prioritize speed within that
+> limit and show me the plan before starting.
+
+The coordinator estimates Planner, Verifier, Worker, Auditor, Meta-Auditor
+and Monitor counts, separates conditional reviews from the initial total,
+and proposes a peak and dispatch order. Small tasks can stay solo. Teams
+start only after acceptance. On AGY, the coordinator offers [native Swarm](https://antigravity.google/docs/swarm/)
+and uses it first when accepted. External model relays remain opt-in.
+
+The Monitor checks each open session for missing reports and stalled work.
+The default interval is five minutes. Timed checks require host wakeups and
+access to the swarm board. If unavailable, the coordinator reports the gap
+and checks at milestones. This is a coordination protocol, with no background
+service or change to hook permissions.
+
 ## AGY swarm delegation
 
 Explicitly assign `claude-proxy` for an Anthropic model or `opencodex-proxy` for an OpenAI model. Both are [custom Antigravity subagents](https://antigravity.google/docs/subagents/) using the Flash tier. Ordinary delegation is unchanged. After installing the plugin, check the two entries with `agy agents`. See the [coordinator instructions](skills/swarm-proxy/SKILL.md) for a mixed batch.
@@ -56,15 +79,18 @@ trustworthy-worker-agent/
 ├── plugin.json                                   # Native Antigravity plugin manifest
 ├── hooks.json                                    # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)
 ├── rules/
-│   └── AGENTS.md                                 # Always-on consolidated policy (< 24 KB)
-├── skills/
+│   ├── AGENTS.md                                 # Always-on consolidated policy (< 24 KB)
+│   └── prepare-delegation.md                     # Task and pipeline triggers
 ├── agents/
 │   ├── claude-proxy.md                           # Flash relay to Anthropic through Claude CLI
 │   └── opencodex-proxy.md                        # Flash relay to OpenAI through OpenCodex
 ├── skills/
+│   ├── trustworthy-prepare/
+│   │   └── SKILL.md                              # Team sizing, approval and stall checks
 │   ├── swarm-proxy/
 │   │   ├── SKILL.md                              # Coordinator and transport contract
 │   │   └── scripts/relay.py                      # One-shot run and offline verification
+│   ├── epistemic-execution-audit/
 │   │   ├── SKILL.md                              # 7-step cognitive & execution audit protocol
 │   │   └── references/
 │   │       ├── anti_bypass_rubric.md             # Taxonomy of agent self-deception & rejection triggers
