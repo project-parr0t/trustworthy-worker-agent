@@ -429,6 +429,13 @@
       el("chk-auto-recruit").checked = Boolean(s.auto_recruit);
       el("chk-paused").checked = Boolean(s.paused);
       el("chk-limit-concurrent-only").checked = Boolean(s.limit_concurrent_only);
+      const spiceLabels = { mild: "순한맛", normal: "보통", hardcore: "하드코어" };
+      const curSpice = s.spice_level || "hardcore";
+      const spiceValEl = el("val-spice-level");
+      if (spiceValEl) spiceValEl.textContent = spiceLabels[curSpice] || "하드코어";
+      for (const b of document.querySelectorAll("[data-spice]")) {
+        b.classList.toggle("active", b.dataset.spice === curSpice);
+      }
     }
   }
 
@@ -489,6 +496,55 @@
     el("post-time").textContent = String(s.created_at || "");
     el("post-body").textContent = String(s.body || "글쓴이(OP)가 떡밥을 작성 중입니다...");
 
+    const ctxBox = el("post-context-box");
+    if (ctxBox) {
+      const ctx = state.context || {};
+      ctxBox.innerHTML = "";
+      if (ctx.has_context) {
+        ctxBox.classList.remove("hidden");
+        ctxBox.style.marginTop = "12px";
+        ctxBox.style.padding = "10px 12px";
+        ctxBox.style.borderRadius = "6px";
+        ctxBox.style.border = "1px solid rgba(128,128,128,0.28)";
+        ctxBox.style.fontSize = "12px";
+        const hdr = document.createElement("div");
+        hdr.style.fontWeight = "600";
+        hdr.style.marginBottom = "6px";
+        const dirCount = (ctx.dirs || []).length;
+        const fileTotal = (ctx.dirs || []).reduce((acc, d) => acc + (d.file_count || 0), 0);
+        const imgCount = (ctx.images || []).length;
+        hdr.textContent = `참고 컨텍스트 (READ-ONLY) · 폴더 ${dirCount}개(${fileTotal}파일) · 이미지 ${imgCount}개`;
+        ctxBox.appendChild(hdr);
+        if (ctx.note) {
+          const noteEl = document.createElement("div");
+          noteEl.style.opacity = "0.85";
+          noteEl.style.marginBottom = "6px";
+          noteEl.textContent = String(ctx.note);
+          ctxBox.appendChild(noteEl);
+        }
+        if (imgCount > 0) {
+          const row = document.createElement("div");
+          row.style.display = "flex";
+          row.style.flexWrap = "wrap";
+          row.style.gap = "8px";
+          for (const im of ctx.images || []) {
+            const img = document.createElement("img");
+            img.src = String(im.url || "");
+            img.alt = String(im.name || "context image");
+            img.title = String(im.name || "");
+            img.style.maxWidth = "200px";
+            img.style.maxHeight = "140px";
+            img.style.borderRadius = "4px";
+            img.style.border = "1px solid rgba(128,128,128,0.3)";
+            row.appendChild(img);
+          }
+          ctxBox.appendChild(row);
+        }
+      } else {
+        ctxBox.classList.add("hidden");
+      }
+    }
+
     el("paused-banner").classList.toggle("hidden", !(isLive && cfg.paused));
     const endedBanner = el("post-ended-banner");
     if (!isLive) {
@@ -522,16 +578,32 @@
 
     let heat = 0;
     let heatText = "완전히 식음";
+    const vit = state.vitality || null;
     if (isLive) {
-      const totalOut = st.bored_fighters + st.banned_fighters;
-      heat = Math.max(10, Math.min(100, Math.round(100 - totalOut * 12 + Math.min(st.comment_count, 25) * 1.2)));
-      if (st.active_fighters === 0) heat = 5;
-      heatText = cfg.paused ? "일시정지" : (heat >= 75 ? "활활 타는 중" : heat >= 45 ? "꾸준히 리젠 중" : "식어가는 중");
+      if (vit && typeof vit.heat_score === "number") {
+        heat = vit.heat_score;
+        const repPct = Math.round((vit.repetition_score ?? 0) * 100);
+        if (cfg.paused) heatText = "일시정지";
+        else if (vit.phase === "reignited") heatText = `재점화 중 (반복도 ${repPct}%)`;
+        else if (vit.phase === "blazing") heatText = `활활 타는 중 (반복도 ${repPct}%)`;
+        else if (vit.phase === "active") heatText = `꾸준히 리젠 중 (반복도 ${repPct}%)`;
+        else if (vit.phase === "cooling") heatText = `식어가는 중 (반복도 ${repPct}%)`;
+        else heatText = `자연 소멸 단계 (반복도 ${repPct}%)`;
+      } else {
+        const totalOut = st.bored_fighters + st.banned_fighters;
+        heat = Math.max(10, Math.min(100, Math.round(100 - totalOut * 12 + Math.min(st.comment_count, 25) * 1.2)));
+        if (st.active_fighters === 0) heat = 5;
+        heatText = cfg.paused ? "일시정지" : (heat >= 75 ? "활활 타는 중" : heat >= 45 ? "꾸준히 리젠 중" : "식어가는 중");
+      }
     }
     el("heat-fill").style.width = `${heat}%`;
     el("heat-text").textContent = heatText;
 
-    el("pacing-summary").textContent = `댓글 간격 ${cfg.comment_delay_sec ?? 6}초 · 상한 ${cfg.max_comment_chars ?? 220}자 · ${cfg.limit_concurrent_only ? "동시활성만 제약" : `목표 ${cfg.target_pool_size ?? 6}명`} · 동시 ${cfg.max_concurrent_active ?? 6}명`;
+    const spiceMap = { mild: "순한맛", normal: "보통", hardcore: "하드코어" };
+    const capTxt = cfg.limit_concurrent_only
+      ? "동시활성만 제약"
+      : `상한 ${cfg.target_pool_size ?? 6}명${vit && typeof vit.effective_pool_cap === "number" ? `(현재 ${vit.effective_pool_cap})` : ""}`;
+    el("pacing-summary").textContent = `댓글 간격 ${cfg.comment_delay_sec ?? 6}초 · 글자 ${cfg.max_comment_chars ?? 220}자 · ${capTxt} · 동시 ${cfg.max_concurrent_active ?? 6}명 · ${spiceMap[cfg.spice_level] || "하드코어"}`;
 
     const rosterEl = el("roster-list");
     rosterEl.innerHTML = "";
@@ -760,6 +832,14 @@
         el("dial-max-concurrent").value = String(v);
         el("val-max-concurrent").textContent = `${v}명`;
         saveAdminSettings({ max_concurrent_active: v });
+      } else if (btn.dataset.spice !== undefined) {
+        const v = String(btn.dataset.spice);
+        const spiceLabels = { mild: "순한맛", normal: "보통", hardcore: "하드코어" };
+        if (el("val-spice-level")) el("val-spice-level").textContent = spiceLabels[v] || v;
+        for (const b of document.querySelectorAll("[data-spice]")) {
+          b.classList.toggle("active", b.dataset.spice === v);
+        }
+        saveAdminSettings({ spice_level: v });
       }
     });
   }
@@ -799,6 +879,33 @@
       showToast("떡밥 종료 요청 전송 완료");
     } catch (err) { showToast(err.message, true); }
   });
+
+  const attachCtxBtn = el("btn-attach-context");
+  if (attachCtxBtn) {
+    attachCtxBtn.addEventListener("click", async () => {
+      const raw = await openModal({
+        title: "읽기 전용 컨텍스트 첨부",
+        desc: "참고할 로컬 폴더 또는 이미지 절대경로를 입력하세요. 'clear' 입력 시 첨부를 비웁니다. (100% READ-ONLY)",
+        showInput: true,
+        placeholder: "예: C:\\path\\to\\repo 또는 C:\\path\\to\\shot.png",
+        confirmText: "적용",
+      });
+      if (raw === null || !String(raw).trim()) return;
+      const val = String(raw).trim();
+      try {
+        if (val.toLowerCase() === "clear") {
+          await postJson("/api/admin/context", { clear: true });
+          showToast("컨텍스트 첨부를 비웠습니다.");
+        } else if (/\.(png|jpe?g|webp|gif)$/i.test(val)) {
+          await postJson("/api/admin/context", { context_images: [val] });
+          showToast("읽기 전용 이미지 컨텍스트 첨부 완료");
+        } else {
+          await postJson("/api/admin/context", { context_dirs: [val] });
+          showToast("읽기 전용 폴더 컨텍스트 첨부 완료");
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
 
   el("btn-server-shutdown").addEventListener("click", async () => {
     const ok = await openModal({

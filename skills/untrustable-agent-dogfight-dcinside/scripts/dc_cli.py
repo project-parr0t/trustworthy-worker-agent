@@ -29,9 +29,12 @@ from dc_db import (  # noqa: E402
     make_unique_db_path,
     mod_action,
     new_session,
+    read_session_context_file,
     register_agent,
+    resolve_session_id,
     retire_agent,
     set_post,
+    set_session_context,
     update_session_settings,
 )
 
@@ -61,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", default="")
     p.add_argument("--body", default="")
     p.add_argument("--gaechu-threshold", type=int, default=5)
+    p.add_argument("--context-dir", action="append", default=None, help="Read-only folder path for context grounding (repeatable)")
+    p.add_argument("--context-image", action="append", default=None, help="Read-only image path for context grounding (repeatable)")
+    p.add_argument("--context-note", default="", help="Optional context guidance note")
 
     p = sub.add_parser("gen-ip", help="Generate a unique anonymous ㅇㅇ(IP) handle")
     _add_common(p)
@@ -139,6 +145,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-chars", type=int, default=None, help="Hard character cap for AI comments (60..400)")
     p.add_argument("--max-concurrent", type=int, default=None, help="Max concurrently active/working agent sessions (1..64)")
     p.add_argument("--limit-concurrent-only", choices=("on", "off"), default=None, help="Constrain only concurrent active sessions without target pool size cap")
+    p.add_argument("--spice", choices=("mild", "normal", "hardcore"), default=None, help="Gallery spice level (default hardcore)")
+
+    p = sub.add_parser("pick-persona", help="Sample a non-overlapping persona from the 80x120 DC + 8x4 Expert catalog")
+    _add_common(p)
+    p.add_argument("--domain", choices=("auto", "general", "tech"), default="auto")
+    p.add_argument("--expert", action="store_true", help="Force pick from the 8x4 programming/productivity expert pool")
+    p.add_argument("--spice", choices=("mild", "normal", "hardcore"), default=None)
+    p.add_argument("--stance", default="")
+    p.add_argument("--drift-angle", default="")
+    p.add_argument("--archetype", default=None)
+    p.add_argument("--drive", default=None)
+    p.add_argument("--register", default=None)
+    p.add_argument("--cadence", default=None)
+    p.add_argument("--texture", default=None)
+    p.add_argument("--op", action="store_true")
+    p.add_argument("--out-prompt-file", type=Path, default=None)
+    p.add_argument("--catalog-stats", action="store_true")
+
+    p = sub.add_parser("set-context", help="Attach read-only context folders/images to a session")
+    _add_common(p)
+    p.add_argument("--context-dir", action="append", default=None)
+    p.add_argument("--context-image", action="append", default=None)
+    p.add_argument("--context-note", default=None)
+    p.add_argument("--clear", action="store_true")
+
+    p = sub.add_parser("read-context", help="Strictly read-only bounded reader for an attached context file")
+    _add_common(p)
+    p.add_argument("--path", required=True, help="Relative path inside the attached context directory")
+    p.add_argument("--dir-index", type=int, default=0)
+    p.add_argument("--start-line", type=int, default=1)
+    p.add_argument("--end-line", type=int, default=120)
 
     p = sub.add_parser("end-session", help="Close the gallery thread")
     _add_common(p)
@@ -168,6 +205,9 @@ def main() -> None:
                 title=args.title,
                 body=args.body,
                 gaechu_threshold=args.gaechu_threshold,
+                context_dirs=args.context_dir,
+                context_images=args.context_image,
+                context_note=args.context_note,
             )
             res["db_path"] = str(db_path.resolve())
         elif cmd == "gen-ip":
@@ -227,7 +267,79 @@ def main() -> None:
                 max_comment_chars=args.max_chars,
                 max_concurrent_active=args.max_concurrent,
                 limit_concurrent_only=None if args.limit_concurrent_only is None else (args.limit_concurrent_only == "on"),
+                spice_level=args.spice,
                 actor_nick="CLI 관리자",
+            )
+        elif cmd == "pick-persona":
+            from dc_personas import DEFAULT_SPICE_LEVEL, catalog_summary, detect_tech_domain, pick_persona  # noqa: E402
+            if args.catalog_stats:
+                res = catalog_summary()
+            else:
+                used_archs: list[str] = []
+                resolved_spice = args.spice
+                resolved_domain = args.domain
+                try:
+                    sid_opt = resolve_session_id(conn, args.session)
+                    s_row = conn.execute(
+                        "SELECT gallery_name, topic, spice_level, context_dirs_json FROM sessions WHERE id = ?",
+                        (sid_opt,),
+                    ).fetchone()
+                    if s_row is not None:
+                        if resolved_spice is None and s_row["spice_level"]:
+                            resolved_spice = str(s_row["spice_level"])
+                        if resolved_domain == "auto":
+                            has_ctx_dir = bool(json.loads(s_row["context_dirs_json"] or "[]"))
+                            resolved_domain = detect_tech_domain(
+                                gallery_name=str(s_row["gallery_name"] or ""),
+                                topic=str(s_row["topic"] or ""),
+                                has_context_dir=has_ctx_dir,
+                            )
+                    used_archs = [
+                        str(r["archetype"])
+                        for r in conn.execute(
+                            "SELECT archetype FROM agents WHERE session_id = ? AND status = 'active' AND role IN ('op', 'commenter') AND archetype != ''",
+                            (sid_opt,),
+                        ).fetchall()
+                    ]
+                except Exception:
+                    if resolved_domain == "auto":
+                        resolved_domain = "general"
+                res = pick_persona(
+                    used_archetypes=used_archs,
+                    spice_level=resolved_spice or DEFAULT_SPICE_LEVEL,
+                    domain=resolved_domain if resolved_domain in ("general", "tech") else "general",
+                    force_expert=args.expert,
+                    stance=args.stance,
+                    drift_angle=args.drift_angle,
+                    archetype=args.archetype,
+                    drive=args.drive,
+                    register=args.register,
+                    cadence=args.cadence,
+                    texture=args.texture,
+                    is_op=args.op,
+                )
+                if args.out_prompt_file is not None:
+                    args.out_prompt_file.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_prompt_file.write_text(res["prompt"], encoding="utf-8")
+                    res["prompt_file"] = str(args.out_prompt_file.resolve())
+        elif cmd == "set-context":
+            res = set_session_context(
+                conn,
+                session_id=args.session,
+                context_dirs=args.context_dir,
+                context_images=args.context_image,
+                context_note=args.context_note,
+                clear=args.clear,
+                actor_nick="CLI 관리자",
+            )
+        elif cmd == "read-context":
+            res = read_session_context_file(
+                conn,
+                session_id=args.session,
+                rel_path=args.path,
+                dir_index=args.dir_index,
+                start_line=args.start_line,
+                end_line=args.end_line,
             )
         elif cmd == "end-session":
             res = end_session(conn, args.session, args.reason)

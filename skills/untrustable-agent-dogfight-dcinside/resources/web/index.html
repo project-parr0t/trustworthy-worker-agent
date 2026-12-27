@@ -48,6 +48,7 @@
         </header>
 
         <div id="post-body" class="post-body"></div>
+        <div id="post-context-box" class="context-box hidden"></div>
 
         <div id="paused-banner" class="paused-banner hidden">리젠 일시정지 상태입니다 (로컬 관리자 다이얼에서 재개 가능)</div>
         <div id="post-ended-banner" class="ended-banner hidden"></div>
@@ -163,7 +164,7 @@
 
         <div class="dial-group">
           <div class="dial-head">
-            <label for="dial-target-pool">목표 활성 인원</label>
+            <label for="dial-target-pool">최대 유동 인원 (상한)</label>
             <strong id="val-target-pool">6명</strong>
           </div>
           <input id="dial-target-pool" type="range" min="2" max="64" step="1" value="6" />
@@ -186,6 +187,18 @@
             <button type="button" class="btn-preset" data-concurrent="4">4명</button>
             <button type="button" class="btn-preset" data-concurrent="6">6명</button>
             <button type="button" class="btn-preset" data-concurrent="12">12명</button>
+          </div>
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <span>매운맛 강도</span>
+            <strong id="val-spice-level">하드코어</strong>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="btn-preset" data-spice="mild">순한맛</button>
+            <button type="button" class="btn-preset" data-spice="normal">보통</button>
+            <button type="button" class="btn-preset" data-spice="hardcore">하드코어</button>
           </div>
         </div>
 
@@ -220,6 +233,9 @@
         <div class="control-row">
           <button type="button" id="btn-spawn-request" class="btn-side">새 유동 투입 요청</button>
           <button type="button" id="btn-stop-request" class="btn-side btn-side-danger">떡밥 종료 요청</button>
+        </div>
+        <div class="shutdown-row">
+          <button type="button" id="btn-attach-context" class="btn-side">컨텍스트 첨부 (읽기전용)</button>
         </div>
         <div class="shutdown-row">
           <button type="button" id="btn-server-shutdown" class="btn-side btn-side-shutdown">서버 완전 종료</button>

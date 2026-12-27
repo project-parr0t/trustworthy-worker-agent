@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -35,6 +37,35 @@ KOREAN_ISP_PREFIXES = (
 OVERCROWDED_ROOT_THRESHOLD = 8
 MAX_POOL_SIZE = 64
 MAX_CONCURRENT_ACTIVE_CAP = 64
+SPICE_LEVELS: tuple[str, ...] = ("mild", "normal", "hardcore")
+DEFAULT_SPICE_LEVEL = "hardcore"
+
+_TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9]{2,}")
+_STOP_TOKENS = frozenset({
+    "ㅋㅋ", "ㅋㅋㅋ", "ㅎㅎ", "ㅇㅇ", "ㄴㄴ", "ㄹㅇ", "ㅂㅅ", "ㅅㅂ", "ㅉㅉ", ";;",
+    "그냥", "진짜", "아니", "근데", "그래서", "그러면", "그래도", "이거", "저거", "그거",
+    "여기", "거기", "위에", "아래", "니가", "내가", "우리", "너는", "지금", "아직", "다시",
+    "계속", "이미", "솔직히", "사실", "결국", "어차피", "존나", "개소리", "지랄", "병신",
+})
+
+_CONTEXT_TEXT_EXTS = frozenset({
+    ".md", ".txt", ".rst", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".html", ".css", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".rs", ".go", ".java", ".kt", ".cs", ".c", ".cpp", ".h", ".sql", ".sh", ".ps1",
+})
+_CONTEXT_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_CONTEXT_SKIP_DIRS = frozenset({
+    ".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache",
+    ".pytest_cache", "dist", "build", ".next", ".turbo", ".idea", ".vscode",
+})
+_CONTEXT_SECRET_EXTS = frozenset({".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"})
+_CONTEXT_SECRET_PARTS = ("secret", "credential", "id_rsa", "id_ed25519", "id_ecdsa", "auth_token", "api_key")
+_CONTEXT_MAX_DIRS = 4
+_CONTEXT_MAX_IMAGES = 12
+_CONTEXT_MAX_FILES_PER_DIR = 40
+_CONTEXT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_CONTEXT_READ_MAX_LINES = 200
+_CONTEXT_READ_MAX_BYTES = 16_000
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -57,6 +88,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     max_comment_chars INTEGER NOT NULL DEFAULT 220,
     max_concurrent_active INTEGER NOT NULL DEFAULT 6,
     limit_concurrent_only INTEGER NOT NULL DEFAULT 0,
+    spice_level TEXT NOT NULL DEFAULT 'hardcore',
+    context_dirs_json TEXT NOT NULL DEFAULT '[]',
+    context_images_json TEXT NOT NULL DEFAULT '[]',
+    context_note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     ended_at TEXT
 );
@@ -183,6 +218,10 @@ SESSION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("max_comment_chars", "INTEGER NOT NULL DEFAULT 220"),
     ("max_concurrent_active", "INTEGER NOT NULL DEFAULT 6"),
     ("limit_concurrent_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("spice_level", "TEXT NOT NULL DEFAULT 'hardcore'"),
+    ("context_dirs_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("context_images_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("context_note", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -204,6 +243,7 @@ def _extract_settings(session: sqlite3.Row) -> dict[str, Any]:
         "max_comment_chars": int(session["max_comment_chars"]) if "max_comment_chars" in keys else 220,
         "max_concurrent_active": int(session["max_concurrent_active"]) if "max_concurrent_active" in keys else 6,
         "limit_concurrent_only": bool(session["limit_concurrent_only"]) if "limit_concurrent_only" in keys else False,
+        "spice_level": str(session["spice_level"]) if ("spice_level" in keys and session["spice_level"] in SPICE_LEVELS) else DEFAULT_SPICE_LEVEL,
     }
 
 
@@ -326,6 +366,264 @@ def _vote_counts(conn: sqlite3.Connection, session_id: int, target_type: str, ta
     return up, down
 
 
+def _is_secret_filename(name: str) -> bool:
+    low = name.lower()
+    if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+        return True
+    if Path(low).suffix in _CONTEXT_SECRET_EXTS:
+        return True
+    return any(part in low for part in _CONTEXT_SECRET_PARTS)
+
+
+def _validate_context_dirs(dirs: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in dirs or []:
+        s = str(raw).strip()
+        if not s:
+            continue
+        p = Path(s).expanduser().resolve()
+        if not p.exists() or not p.is_dir():
+            raise GalleryError(f"컨텍스트 폴더를 찾을 수 없습니다: {s}")
+        ps = str(p)
+        if ps not in seen:
+            seen.add(ps)
+            out.append(ps)
+        if len(out) >= _CONTEXT_MAX_DIRS:
+            break
+    return out
+
+
+def _validate_context_images(images: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in images or []:
+        s = str(raw).strip()
+        if not s:
+            continue
+        p = Path(s).expanduser().resolve()
+        if not p.exists() or not p.is_file():
+            raise GalleryError(f"컨텍스트 이미지를 찾을 수 없습니다: {s}")
+        if _is_secret_filename(p.name):
+            raise GalleryError(f"보안상 첨부할 수 없는 파일입니다: {p.name}")
+        if p.suffix.lower() not in _CONTEXT_IMAGE_EXTS:
+            raise GalleryError(f"지원하지 않는 이미지 형식입니다 ({p.suffix}): {p.name}")
+        if p.stat().st_size > _CONTEXT_MAX_IMAGE_BYTES:
+            raise GalleryError(f"이미지 파일 크기 초과(최대 10MB): {p.name}")
+        ps = str(p)
+        if ps not in seen:
+            seen.add(ps)
+            out.append(ps)
+        if len(out) >= _CONTEXT_MAX_IMAGES:
+            break
+    return out
+
+
+def _load_json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _build_context_manifest(session: sqlite3.Row, include_abs_paths: bool = False) -> dict[str, Any]:
+    keys = set(session.keys())
+    dirs = _load_json_list(session["context_dirs_json"]) if "context_dirs_json" in keys else []
+    images = _load_json_list(session["context_images_json"]) if "context_images_json" in keys else []
+    note = str(session["context_note"]) if ("context_note" in keys and session["context_note"]) else ""
+
+    dir_entries: list[dict[str, Any]] = []
+    for d_idx, raw_dir in enumerate(dirs):
+        root = Path(raw_dir)
+        files_out: list[str] = []
+        truncated = False
+        if root.is_dir():
+            root_resolved = root.resolve()
+            for cur_root, subdirs, filenames in os.walk(str(root_resolved), followlinks=False):
+                subdirs[:] = sorted(sd for sd in subdirs if sd not in _CONTEXT_SKIP_DIRS and not sd.startswith(".git"))
+                for fname in sorted(filenames):
+                    if _is_secret_filename(fname):
+                        continue
+                    fp = Path(cur_root) / fname
+                    if fp.is_symlink():
+                        continue
+                    if fp.suffix.lower() not in _CONTEXT_TEXT_EXTS:
+                        continue
+                    try:
+                        resolved_fp = fp.resolve()
+                        if not resolved_fp.is_relative_to(root_resolved):
+                            continue
+                        rel = resolved_fp.relative_to(root_resolved).as_posix()
+                    except Exception:
+                        continue
+                    if len(files_out) >= _CONTEXT_MAX_FILES_PER_DIR:
+                        truncated = True
+                        break
+                    files_out.append(rel)
+                if truncated:
+                    break
+        entry: dict[str, Any] = {
+            "dir_index": d_idx,
+            "name": root.name or raw_dir,
+            "file_count": len(files_out),
+            "truncated": truncated,
+            "files": files_out,
+        }
+        if include_abs_paths:
+            entry["abs_path"] = raw_dir
+        dir_entries.append(entry)
+
+    img_entries: list[dict[str, Any]] = []
+    for i_idx, raw_img in enumerate(images):
+        ip = Path(raw_img)
+        entry = {
+            "image_index": i_idx,
+            "name": ip.name,
+            "url": f"/api/context/image/{i_idx}",
+        }
+        if include_abs_paths:
+            entry["abs_path"] = raw_img
+        img_entries.append(entry)
+
+    has_context = bool(dir_entries or img_entries or note)
+    result: dict[str, Any] = {
+        "read_only": True,
+        "has_context": has_context,
+        "note": note,
+        "dirs": dir_entries,
+        "images": img_entries,
+    }
+    if include_abs_paths and has_context:
+        result["read_only_rule"] = (
+            "첨부된 컨텍스트 폴더·이미지는 100% READ-ONLY다. 절대 파일 생성/수정/삭제/이동/셸 쓰기를 하지 마라. "
+            "폴더 파일은 dc_cli.py read-context로만 읽고, 이미지는 read_file로만 확인해라. 안 읽은 내용 지어내기 금지."
+        )
+    return result
+
+
+def set_session_context(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    context_dirs: list[str] | None = None,
+    context_images: list[str] | None = None,
+    context_note: str | None = None,
+    clear: bool = False,
+    actor_nick: str = "로컬 관리자",
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        session = _get_session_row(conn, sid)
+        if clear:
+            new_dirs: list[str] = []
+            new_images: list[str] = []
+            new_note = ""
+        else:
+            existing_dirs = _load_json_list(session["context_dirs_json"]) if "context_dirs_json" in session.keys() else []
+            existing_images = _load_json_list(session["context_images_json"]) if "context_images_json" in session.keys() else []
+            new_dirs = _validate_context_dirs(existing_dirs + list(context_dirs or [])) if context_dirs is not None else existing_dirs
+            new_images = _validate_context_images(existing_images + list(context_images or [])) if context_images is not None else existing_images
+            new_note = str(context_note).strip() if context_note is not None else (str(session["context_note"]) if "context_note" in session.keys() else "")
+
+        conn.execute(
+            "UPDATE sessions SET context_dirs_json = ?, context_images_json = ?, context_note = ? WHERE id = ?",
+            (json.dumps(new_dirs, ensure_ascii=False), json.dumps(new_images, ensure_ascii=False), new_note, sid),
+        )
+        summary = "컨텍스트(읽기전용) 비움" if clear else f"컨텍스트(읽기전용) 갱신: 폴더 {len(new_dirs)}개, 이미지 {len(new_images)}개"
+        _log_event(
+            conn,
+            sid,
+            "context_updated",
+            summary,
+            actor_id="admin",
+            actor_nick=actor_nick,
+            payload={"dir_count": len(new_dirs), "image_count": len(new_images), "read_only": True},
+        )
+        updated = _get_session_row(conn, sid)
+        manifest = _build_context_manifest(updated, include_abs_paths=False)
+        conn.execute("COMMIT")
+        return {"session_id": sid, "context": manifest}
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def read_session_context_file(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    rel_path: str,
+    dir_index: int = 0,
+    start_line: int = 1,
+    end_line: int = 120,
+) -> dict[str, Any]:
+    """Strictly read-only bounded file reader for an attached session context dir."""
+    sid = resolve_session_id(conn, session_id)
+    session = _get_session_row(conn, sid)
+    dirs = _load_json_list(session["context_dirs_json"]) if "context_dirs_json" in session.keys() else []
+    if not dirs:
+        raise GalleryError("이 세션에 첨부된 컨텍스트 폴더가 없습니다.")
+    idx = int(dir_index)
+    if idx < 0 or idx >= len(dirs):
+        raise GalleryError(f"유효하지 않은 dir_index입니다: {idx}")
+
+    raw_rel = str(rel_path).strip().replace("\\", "/")
+    if not raw_rel or raw_rel.startswith("/") or "\x00" in raw_rel:
+        raise GalleryError("상대 파일 경로가 올바르지 않습니다.")
+
+    root_resolved = Path(dirs[idx]).resolve()
+    candidate = root_resolved / raw_rel
+    if candidate.is_symlink():
+        raise GalleryError("심볼릭 링크 파일은 읽을 수 없습니다.")
+    target = candidate.resolve()
+    if not target.is_relative_to(root_resolved):
+        raise GalleryError("컨텍스트 폴더 밖 경로 접근은 금지됩니다.")
+    if not target.exists() or not target.is_file():
+        raise GalleryError(f"컨텍스트 파일을 찾을 수 없습니다: {raw_rel}")
+    if _is_secret_filename(target.name):
+        raise GalleryError(f"보안상 읽을 수 없는 파일입니다: {target.name}")
+    if target.suffix.lower() not in _CONTEXT_TEXT_EXTS:
+        raise GalleryError(f"읽기 허용되지 않은 확장자입니다: {target.suffix}")
+
+    text = target.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    s = max(1, int(start_line))
+    e = min(len(lines), max(s, int(end_line)), s + _CONTEXT_READ_MAX_LINES - 1)
+    sliced = "\n".join(lines[s - 1 : e])
+    truncated = False
+    raw_bytes = sliced.encode("utf-8")
+    if len(raw_bytes) > _CONTEXT_READ_MAX_BYTES:
+        sliced = raw_bytes[:_CONTEXT_READ_MAX_BYTES].decode("utf-8", errors="ignore")
+        truncated = True
+    return {
+        "read_only": True,
+        "dir_index": idx,
+        "dir_name": root_resolved.name,
+        "rel_path": target.relative_to(root_resolved).as_posix(),
+        "start_line": s,
+        "end_line": e,
+        "total_lines": len(lines),
+        "truncated": truncated or e < len(lines),
+        "content": sliced,
+    }
+
+
+def get_session_context_image_path(conn: sqlite3.Connection, session_id: int | None, image_index: int) -> tuple[Path, str]:
+    sid = resolve_session_id(conn, session_id)
+    session = _get_session_row(conn, sid)
+    images = _load_json_list(session["context_images_json"]) if "context_images_json" in session.keys() else []
+    idx = int(image_index)
+    if idx < 0 or idx >= len(images):
+        raise GalleryError("해당 컨텍스트 이미지를 찾을 수 없습니다.")
+    ip = Path(images[idx]).resolve()
+    if not ip.exists() or not ip.is_file() or ip.suffix.lower() not in _CONTEXT_IMAGE_EXTS or _is_secret_filename(ip.name):
+        raise GalleryError("컨텍스트 이미지 파일을 읽을 수 없습니다.")
+    ctype, _ = mimetypes.guess_type(str(ip))
+    return ip, ctype or "application/octet-stream"
+
+
 def new_session(
     conn: sqlite3.Connection,
     gallery_name: str,
@@ -334,16 +632,36 @@ def new_session(
     title: str = "",
     body: str = "",
     gaechu_threshold: int = 5,
+    context_dirs: list[str] | None = None,
+    context_images: list[str] | None = None,
+    context_note: str = "",
 ) -> dict[str, Any]:
+    validated_dirs = _validate_context_dirs(context_dirs)
+    validated_images = _validate_context_images(context_images)
+    clean_note = str(context_note or "").strip()
     now = utc_now_iso()
     conn.execute("BEGIN IMMEDIATE")
     try:
         cur = conn.execute(
             """
-            INSERT INTO sessions (gallery_name, gallery_type, topic, title, body, gaechu_threshold, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO sessions (
+                gallery_name, gallery_type, topic, title, body, gaechu_threshold,
+                context_dirs_json, context_images_json, context_note, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (gallery_name.strip(), gallery_type.strip() or "마이너 갤러리", topic.strip(), title.strip(), body.strip(), int(gaechu_threshold), now),
+            (
+                gallery_name.strip(),
+                gallery_type.strip() or "마이너 갤러리",
+                topic.strip(),
+                title.strip(),
+                body.strip(),
+                int(gaechu_threshold),
+                json.dumps(validated_dirs, ensure_ascii=False),
+                json.dumps(validated_images, ensure_ascii=False),
+                clean_note,
+                now,
+            ),
         )
         sid = int(cur.lastrowid)
         _log_event(
@@ -351,8 +669,16 @@ def new_session(
             sid,
             "session_start",
             f"[{gallery_name.strip()} {gallery_type.strip() or '마이너 갤러리'}] 새 떡밥 개장: {topic.strip()}",
-            payload={"gallery_name": gallery_name.strip(), "topic": topic.strip()},
+            payload={
+                "gallery_name": gallery_name.strip(),
+                "topic": topic.strip(),
+                "context_dir_count": len(validated_dirs),
+                "context_image_count": len(validated_images),
+                "read_only_context": True,
+            },
         )
+        session_row = _get_session_row(conn, sid)
+        manifest = _build_context_manifest(session_row, include_abs_paths=False)
         conn.execute("COMMIT")
         return {
             "session_id": sid,
@@ -363,6 +689,7 @@ def new_session(
             "body": body.strip(),
             "gaechu_threshold": int(gaechu_threshold),
             "status": "active",
+            "context": manifest,
             "created_at": now,
         }
     except Exception:
@@ -1160,6 +1487,7 @@ def update_session_settings(
     max_comment_chars: int | None = None,
     max_concurrent_active: int | None = None,
     limit_concurrent_only: bool | None = None,
+    spice_level: str | None = None,
     actor_nick: str = "로컬 관리자",
 ) -> dict[str, Any]:
     sid = resolve_session_id(conn, session_id)
@@ -1207,6 +1535,13 @@ def update_session_settings(
         updates.append("limit_concurrent_only = ?")
         params.append(val)
         changes.append(f"동시활성만제약 {'ON' if val else 'OFF'}")
+    if spice_level is not None:
+        sval = str(spice_level).strip().lower()
+        if sval not in SPICE_LEVELS:
+            raise GalleryError(f"spice_level은 {', '.join(SPICE_LEVELS)} 중 하나여야 합니다.")
+        updates.append("spice_level = ?")
+        params.append(sval)
+        changes.append(f"매운맛 {sval}")
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1466,6 +1801,165 @@ def _compute_thread_overview(
     }
 
 
+def _extract_topic_tokens(text: str) -> set[str]:
+    out: set[str] = set()
+    for raw in _TOKEN_RE.findall(str(text).lower()):
+        if raw in _STOP_TOKENS or raw.isdigit():
+            continue
+        if len(raw) >= 2:
+            out.add(raw)
+    return out
+
+
+def _compute_thread_vitality(
+    conn: sqlite3.Connection,
+    sid: int,
+    settings: dict[str, Any],
+    active_fighters: int,
+    bored_retired_count: int,
+    banned_count: int,
+) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT id, is_user, is_host, status, body, created_at
+        FROM comments
+        WHERE session_id = ? AND status = 'visible' AND is_host = 0
+        ORDER BY id ASC
+        """,
+        (sid,),
+    ).fetchall()
+
+    token_sets = [_extract_topic_tokens(r["body"]) for r in rows]
+    total_vis = len(rows)
+
+    if total_vis < 10:
+        novelty_score = 1.0
+    else:
+        recent_slice = token_sets[-12:]
+        older_slice = token_sets[-36:-12] if total_vis > 12 else []
+        recent_union: set[str] = set().union(*recent_slice) if recent_slice else set()
+        older_union: set[str] = set().union(*older_slice) if older_slice else set()
+        if recent_union:
+            new_ratio = len(recent_union - older_union) / len(recent_union) if older_union else 1.0
+        else:
+            new_ratio = 0.0
+
+        overlaps: list[float] = []
+        for idx in range(1, len(recent_slice)):
+            a, b = recent_slice[idx - 1], recent_slice[idx]
+            union_sz = len(a | b)
+            if union_sz > 0:
+                overlaps.append(len(a & b) / union_sz)
+        adj_overlap = sum(overlaps) / len(overlaps) if overlaps else 0.0
+        novelty_raw = 0.72 * new_ratio + 0.28 * (1.0 - min(1.0, adj_overlap * 2.0))
+        novelty_score = round(max(0.0, min(1.0, novelty_raw)), 2)
+
+    repetition_score = round(max(0.0, min(1.0, 1.0 - novelty_score)), 2)
+
+    user_spark = False
+    fresh_angle_spark = False
+    if total_vis > 0:
+        last4 = rows[-4:]
+        user_spark = any(bool(r["is_user"]) and len(_extract_topic_tokens(r["body"])) >= 2 for r in last4)
+        if total_vis >= 8:
+            last4_union: set[str] = set().union(*token_sets[-4:])
+            prev_union: set[str] = set().union(*token_sets[-20:-4])
+            if last4_union and prev_union:
+                fresh_ratio = len(last4_union - prev_union) / len(last4_union)
+                fresh_angle_spark = fresh_ratio >= 0.45 and len(last4_union - prev_union) >= 4
+
+    reignition_spark = bool(user_spark or fresh_angle_spark)
+    idle_decay = 0.0
+    if total_vis > 0 and rows[-1]["created_at"]:
+        try:
+            last_dt = datetime.strptime(str(rows[-1]["created_at"]), "%Y-%m-%d %H:%M:%S")
+            idle_sec = max(0.0, (datetime.now() - last_dt).total_seconds())
+            if idle_sec > 90.0:
+                idle_decay = min(25.0, (idle_sec - 90.0) / 12.0)
+        except Exception:
+            idle_decay = 0.0
+
+    reignition_bonus = 0.0
+    if user_spark:
+        reignition_bonus += 18.0
+    if fresh_angle_spark:
+        reignition_bonus += 12.0
+    reignition_bonus = min(22.0, reignition_bonus)
+
+    raw_heat = (
+        85.0
+        + (novelty_score - 0.45) * 45.0
+        - bored_retired_count * 7.0
+        - banned_count * 4.0
+        - idle_decay
+        + reignition_bonus
+    )
+    heat_score = int(max(0, min(100, round(raw_heat))))
+    if active_fighters == 0 and not user_spark:
+        heat_score = 0
+
+    if reignition_spark and heat_score >= 45 and bored_retired_count >= 2:
+        phase = "reignited"
+    elif heat_score >= 70:
+        phase = "blazing"
+    elif heat_score >= 45:
+        phase = "active"
+    elif heat_score >= 25:
+        phase = "cooling"
+    else:
+        phase = "dying"
+
+    cap_base = MAX_POOL_SIZE if settings["limit_concurrent_only"] else int(settings["target_pool_size"])
+    if heat_score >= 65:
+        effective_pool_cap = cap_base
+    elif heat_score >= 45:
+        effective_pool_cap = max(2, round(cap_base * 0.65))
+    elif heat_score >= 25:
+        effective_pool_cap = max(2 if reignition_spark else 1, round(cap_base * 0.35))
+    else:
+        effective_pool_cap = 2 if reignition_spark else 0
+
+    should_recruit = (
+        (not settings["paused"])
+        and bool(settings["auto_recruit"])
+        and (active_fighters < effective_pool_cap)
+    )
+
+    if phase == "reignited":
+        cooling_note = "새 각도·유저 떡밥으로 재점화됨. 자연스럽게 1~2명 정도만 다시 붙을 수 있음."
+    elif phase in ("cooling", "dying"):
+        cooling_note = (
+            f"반복도 {int(repetition_score * 100)}%로 떡밥이 식는 중. "
+            "목표 인원을 억지로 채우지 말고 자연스럽게 줄어들게 두어라."
+        )
+    else:
+        cooling_note = "떡밥 화력 유지 중."
+
+    return {
+        "heat_score": heat_score,
+        "novelty_score": novelty_score,
+        "repetition_score": repetition_score,
+        "phase": phase,
+        "reignition_spark": reignition_spark,
+        "user_spark": user_spark,
+        "fresh_angle_spark": fresh_angle_spark,
+        "effective_pool_cap": effective_pool_cap,
+        "should_recruit": should_recruit,
+        "cooling_note": cooling_note,
+    }
+
+
+def _spice_rule_text(spice_level: str) -> str:
+    if spice_level == "hardcore":
+        return (
+            "매운맛(하드코어): 논리 토론회 금지. 익명 유동의 독해력·능지·허세·겜안분 기질에 대한 직구 인신공격, "
+            "조리돌림, 같은 편 팀킬 전부 허용. 현실 폭력/자해 협박·실제 신상털이·보호집단 혐오만 절대 금지."
+        )
+    if spice_level == "normal":
+        return "매운맛(보통): 직설적이고 거친 디씨 구어체로 치고박되 과도한 쌍욕 도배는 절제."
+    return "매운맛(순한맛): 쌍욕과 과한 인신공격 없이 재치·빈정거림·반박 위주로 참여."
+
+
 def get_agent_feed(
     conn: sqlite3.Connection,
     session_id: int | None,
@@ -1554,6 +2048,25 @@ def get_agent_feed(
 
     settings = _extract_settings(session)
     wait_sec = _recommended_wait_sec(comment_stats["last_at"], settings["comment_delay_sec"])
+    dep_rows = conn.execute(
+        "SELECT status, bored, COUNT(*) AS cnt FROM agents WHERE session_id = ? AND role IN ('op', 'commenter') GROUP BY status, bored",
+        (sid,),
+    ).fetchall()
+    active_fighter_cnt = 0
+    bored_retired_cnt = 0
+    banned_cnt = 0
+    for dr in dep_rows:
+        if dr["status"] == "active":
+            active_fighter_cnt += int(dr["cnt"])
+        elif dr["status"] == "retired" and bool(dr["bored"]):
+            bored_retired_cnt += int(dr["cnt"])
+        elif dr["status"] == "banned":
+            banned_cnt += int(dr["cnt"])
+    vitality = _compute_thread_vitality(
+        conn, sid, settings, active_fighter_cnt, bored_retired_cnt, banned_cnt
+    )
+    context_manifest = _build_context_manifest(session, include_abs_paths=True)
+
     if caller_comment_count == 0:
         thread_spread_hint = (
             "너는 방금 들어온 신규 유동이다. 기존 과밀 타래 대댓글로 바로 붙지 말고, "
@@ -1563,8 +2076,7 @@ def get_agent_feed(
     elif overview["overcrowded_roots"] or (total_comments >= 10 and top_level_ratio < 0.25):
         parts: list[str] = []
         if overview["overcrowded_roots"]:
-            ids_str = ", ".join(f"#{rid}" for rid in overview["overcrowded_roots"])
-            parts.append(f"과밀 타래(대댓글 {OVERCROWDED_ROOT_THRESHOLD}개 이상): {ids_str}")
+            parts.append(f"대댓글이 몰린 과밀 타래 {len(overview['overcrowded_roots'])}개 있음")
         if total_comments >= 10 and top_level_ratio < 0.25:
             parts.append(f"독립 원댓글 비중 낮음({top_level_count}/{total_comments}, {int(top_level_ratio * 100)}%)")
         prefix = " / ".join(parts)
@@ -1589,14 +2101,25 @@ def get_agent_feed(
             "comment_count": caller_comment_count,
         },
         "settings": settings,
+        "vitality": vitality,
+        "context": context_manifest,
         "recommended_wait_sec": wait_sec,
         "length_rule": (
             f"대화 흐름과 네 어체에 맞게 길이를 섞어라(1줄 초단문 10~45자 환영, 보통 40~110자, "
             f"최대 {settings['max_comment_chars']}자 초과 시 거부). 직전 댓글과 같은 줄 수·종결어미 복붙 금지."
         ),
+        "no_number_rule": (
+            "실제 디씨엔 댓글 번호가 없다. 댓글 본문에 '36번/#109/50플' 같은 숫자 번호를 절대 쓰지 말고 "
+            "'위에 놈', '글쓴이', '220.67'처럼 불러라."
+        ),
+        "silent_retire_rule": (
+            "퇴역할 때 70%는 작별 댓글 없이 조용히 retire만 호출해라. "
+            "댓글에 '세 바퀴/도돌이표/레퍼토리/떡밥 식음/노잼이라 튄다' 같은 메타 작별사 금지."
+        ),
+        "spice_rule": _spice_rule_text(settings["spice_level"]),
         "concurrency_rule": (
             f"동시 활성 세션 상한 {settings['max_concurrent_active']}명"
-            f"({'동시 활성만 제약 ON' if settings['limit_concurrent_only'] else '목표 풀 ' + str(settings['target_pool_size']) + '명'}). "
+            f"({'동시 활성만 제약 ON' if settings['limit_concurrent_only'] else '최대 풀 ' + str(settings['target_pool_size']) + '명'}). "
             "스웜 보드 핑은 반드시 1명만 깨우고 @all 금지."
         ),
         "thread_spread_hint": thread_spread_hint,
@@ -1701,13 +2224,20 @@ def get_host_status(conn: sqlite3.Connection, session_id: int | None) -> dict[st
     non_host_active = sum(1 for a in active_agents if a["role"] in ("op", "commenter"))
     active_visitors = sum(1 for a in active_agents if a["role"] == "visitor")
     total_departed = len(retired_agents) + len(banned_agents)
+    settings = _extract_settings(session)
+    vitality = _compute_thread_vitality(
+        conn, sid, settings, non_host_active, bored_retired, len(banned_agents)
+    )
+    context_manifest = _build_context_manifest(session, include_abs_paths=False)
     return {
         "session_id": sid,
         "gallery_name": session["gallery_name"],
         "topic": session["topic"],
         "status": session["status"],
         "end_reason": session["end_reason"],
-        "settings": _extract_settings(session),
+        "settings": settings,
+        "vitality": vitality,
+        "context": context_manifest,
         "post_up": post_up,
         "post_down": post_down,
         "total_comments": int(comment_stats["cnt"]),
@@ -1812,9 +2342,17 @@ def get_public_state(conn: sqlite3.Connection, session_id: int | None) -> dict[s
     bored_fighters = sum(1 for a in roster if a["status"] == "retired" and a["bored"] and not a["is_visitor"])
     banned_fighters = sum(1 for a in roster if a["status"] == "banned")
 
+    settings = _extract_settings(session)
+    vitality = _compute_thread_vitality(
+        conn, sid, settings, active_fighters, bored_fighters, banned_fighters
+    )
+    context_manifest = _build_context_manifest(session, include_abs_paths=False)
+
     return {
         "latest_event_id": latest_event_id,
-        "settings": _extract_settings(session),
+        "settings": settings,
+        "vitality": vitality,
+        "context": context_manifest,
         "session": {
             "id": sid,
             "gallery_name": session["gallery_name"],

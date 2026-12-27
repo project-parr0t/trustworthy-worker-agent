@@ -40,7 +40,9 @@ from dc_db import (  # noqa: E402
     file_report,
     get_or_create_visitor_profile,
     get_public_state,
+    get_session_context_image_path,
     init_db,
+    set_session_context,
     update_session_settings,
 )
 
@@ -342,13 +344,33 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/stream":
             self._handle_stream()
             return
+        if path.startswith("/api/context/image/"):
+            idx_str = path[len("/api/context/image/"):]
+            if not idx_str.isdigit():
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            conn = connect_db(self.server.db_path)
+            try:
+                img_path, ctype = get_session_context_image_path(conn, self.server.fixed_session_id, int(idx_str))
+                raw = img_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except GalleryError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+            finally:
+                conn.close()
+            return
         self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path in ("/api/admin/settings", "/api/user/control", "/api/admin/shutdown"):
+        if path in ("/api/admin/settings", "/api/admin/context", "/api/user/control", "/api/admin/shutdown"):
             if not self._require_localhost():
                 return
 
@@ -433,6 +455,19 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                     max_comment_chars=data.get("max_comment_chars"),
                     max_concurrent_active=data.get("max_concurrent_active"),
                     limit_concurrent_only=data.get("limit_concurrent_only"),
+                    spice_level=data.get("spice_level"),
+                    actor_nick="로컬 관리자",
+                )
+            elif path == "/api/admin/context":
+                raw_dirs = data.get("context_dirs")
+                raw_images = data.get("context_images")
+                res = set_session_context(
+                    conn,
+                    session_id=self.server.fixed_session_id,
+                    context_dirs=raw_dirs if isinstance(raw_dirs, list) else None,
+                    context_images=raw_images if isinstance(raw_images, list) else None,
+                    context_note=data.get("context_note"),
+                    clear=bool(data.get("clear", False)),
                     actor_nick="로컬 관리자",
                 )
             else:
