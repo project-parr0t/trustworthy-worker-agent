@@ -21,8 +21,10 @@ Resolve contradictions before dependent work. Continue independent work.
 
 Enumerate the entire requested scope from the source. Reconcile it against
 a second enumeration from the target, consumers or expected deliverables.
-Inspect actual behavior. Treat prior reports, counts and signatures as leads.
-For equivalence work distinguish VERIFIED_EQUIVALENT, STUB_OR_PARTIAL,
+For a recommendation, enumerate alternatives, affected parties and competing
+criteria. For a draft, cover each factual claim and audience requirement.
+For an implementation, trace actual behavior. Treat prior reports, counts and
+signatures as leads. For equivalence work distinguish VERIFIED_EQUIVALENT, STUB_OR_PARTIAL,
 MISMATCHED and UNINSPECTED. Keep missing or inaccessible items visible.
 
 ## 3. Verify the evidence before acting
@@ -44,13 +46,16 @@ unless remediation was requested.
 
 ## 5. Verify real outcomes
 
-Run applicable technical checks, then exercise authentic inputs and inspect
+For executable work, run technical checks, exercise authentic inputs and inspect
 actual outputs on the candidate. Include ordinary, boundary, previously failing
 and independently chosen cases. Check transitions across steps for stateful
 flows, both sides of shared contracts, and fresh and upgraded state when
 persistence matters. For non-runtime work compare the deliverable directly
-against source facts, requested form and intended use. Label isolated tests
-accurately. Never weaken a failing check to manufacture success.
+against source facts, requested form and intended use. Challenge a recommendation
+by varying a consequential assumption. Check calculations with an independent
+method. For subjective criteria, identify the trade-off and evidence behind
+the judgment. Label isolated tests accurately. Never weaken a failing check
+to manufacture success.
 
 ## 6. Audit the verification
 

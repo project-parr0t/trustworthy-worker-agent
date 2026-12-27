@@ -57,6 +57,10 @@ FILE_REREAD_CHURN_THRESHOLD = 6
 CONSECUTIVE_CHURN_THRESHOLD = 3
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent).resolve()
 ENTRY_SKILL = "epistemic-execution-audit"
+RULE_REMINDER = (
+    "Apply rules/AGENTS.md and rules/prepare-delegation.md from skill load through reporting. "
+    "Restore missing rules and the active assignment before proceeding."
+)
 
 # Tool name aliases across Antigravity surfaces (2.0 / CLI / IDE).
 READ_TOOLS = {"read_file", "view_file"}
@@ -172,7 +176,9 @@ SKIP_TESTS_FLAG_PATTERN = re.compile(
 TEST_VERIFY_SEGMENT_PATTERNS = [
     re.compile(r"^\s*(?:pytest|jest|vitest|mocha|rspec|phpunit)(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:python|python3|py)\s+(?:-[A-Za-z0-9.]+\s+)*-m\s+(?:pytest|unittest)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:python|python3|py|node)\s+\S*(?:test|verify|audit|validate)\S*(?:\s|$)", re.IGNORECASE),
+    # Only the script basename identifies a check. Parent directories can
+    # themselves contain words like "audit" or "test" for unrelated utilities.
+    re.compile(r"^\s*(?:python|python3|py|node)\s+(?:\S*[/\\])?[^/\\\s]*(?:test|verify|audit|validate)[^/\\\s]*(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat|mvn|mvnw)\s+.*(?:test|check|verify)\b", re.IGNORECASE),
     re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|verify|e2e|integration))(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:cargo|go|dotnet)\s+test(?:\s|$)", re.IGNORECASE),
@@ -180,7 +186,7 @@ TEST_VERIFY_SEGMENT_PATTERNS = [
 BUILD_ONLY_VERIFY_SEGMENT_PATTERNS = [
     re.compile(r"^\s*(?:tsc|eslint|ruff|mypy|flake8|pylint|shellcheck)(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:python|python3|py)\s+(?:-[A-Za-z0-9.]+\s+)*-m\s+(?:mypy|ruff|flake8|pylint|py_compile)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:python|python3|py|node)\s+\S*(?:lint|check)\S*(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^\s*(?:python|python3|py|node)\s+(?:\S*[/\\])?[^/\\\s]*(?:lint|check)[^/\\\s]*(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:\./|\.\\)?(?:gradle|gradlew|gradlew\.bat|mvn|mvnw)\s+.*(?:build|assemble|compile\w*|classes|package)\b", re.IGNORECASE),
     re.compile(r"^\s*(?:npm|pnpm|yarn|bun)\s+run\s+(?:lint|build|check|typecheck)(?:\s|$)", re.IGNORECASE),
     re.compile(r"^\s*(?:cargo|go|dotnet)\s+(?:build|check|clippy|vet)(?:\s|$)", re.IGNORECASE),
@@ -989,6 +995,9 @@ def collect_unverified_packaging_reasons(cwd: str, state: dict[str, Any]) -> lis
     sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
     reasons: list[str] = []
     repo_key = repo_state_key(cwd)
+    active = state["activeAuditSubagentsByRepo"].get(repo_key, [])
+    if active:
+        reasons.append(f"{len(active)} outstanding audit(s)")
     aborted_map = state.get("abortedAuditsByRepo") or {}
     aborted = aborted_map.get(repo_key) or []
     if aborted:
@@ -1259,7 +1268,9 @@ def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], se
         text = Path(resolved_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    if scoped and (not text or re.search(r"\bVERDICT\s*:\s*FAIL\b", text, re.I)):
+    if (scoped or AUDIT_PASS_VERDICT_PATTERN.search(text)) and (
+        not text or re.search(r"\bVERDICT\s*:\s*FAIL\b", text, re.I)
+    ):
         reason = "Unreadable audit or unresolved FAIL verdict"
     if reason:
         incomplete[key] = {"path": resolved_path, "reason": reason, "seq": seq}
@@ -1293,6 +1304,8 @@ def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], se
 
 def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     detect_compaction_or_rotation(payload, state)
+    state["rulesAnnouncedEpoch"] = state["contextEpoch"]
+    state.pop("skillReadPending", None)
     return {
         "injectSteps": [
             {
@@ -1301,7 +1314,7 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
                         "[Trustworthy Worker Enforcer Active] Lifecycle guards are active for persistent "
                         "read-only locks, versioned direct-read Verify-Before-Write receipts, "
                         "target-bound anti-tampering, content-revision "
-                        "verification tracking, and pre-proposal self-audit checks. Obey rules/AGENTS.md. "
+                        f"verification tracking, and pre-proposal self-audit checks. {RULE_REMINDER} "
                         f"Load {ENTRY_SKILL} for new user tasks. Default to Light unless instructed otherwise."
                     )
                 }
@@ -1391,6 +1404,11 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any], conn: 
             f"COMPACTION/ROTATION DETECTED (epoch {state['contextEpoch']}, step {cp_step}): "
             "Prior file-read receipts were invalidated. Re-read canonical trackers and target files directly before editing."
         )
+    # A host may load a bundled skill after session start without having
+    # delivered SessionStart. Restore the rules once per context, not per tool.
+    if state.pop("skillReadPending", False) or compaction_detected:
+        notices.append(RULE_REMINDER)
+        state["rulesAnnouncedEpoch"] = state["contextEpoch"]
 
     if invocation_num == 0:
         reset_task_poll_tracker(state)
@@ -1428,6 +1446,9 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any], conn: 
         incomplete_audits = state.get("incompleteAuditReports") or {}
         if incomplete_audits:
             obligations.append(f"INCOMPLETE_AUDIT_REPORTS({len(incomplete_audits)})")
+        active_audits = state["activeAuditSubagentsByRepo"].get(repo_key, [])
+        if active_audits:
+            obligations.append(f"ACTIVE_AUDITS({len(active_audits)})")
         aborted_audits = (state.get("abortedAuditsByRepo") or {}).get(repo_key) or []
         if aborted_audits:
             obligations.append(f"ABORTED_AUDITS({len(aborted_audits)})")
@@ -1707,6 +1728,10 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any], conn: s
             resolved = resolve_path(target_path, cwd)
             fp = compute_file_fingerprint(resolved)
             if fp is not None:
+                if (state.get("rulesAnnouncedEpoch") != current_epoch
+                        and Path(resolved).name.casefold() == "skill.md"
+                        and Path(resolved).parent.parent == PLUGIN_ROOT / "skills"):
+                    state["skillReadPending"] = True
                 receipts[resolved] = {
                     "provenance": "direct_read",
                     "epoch": current_epoch,
@@ -1932,6 +1957,16 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Co
                 f"ABORTED-AUDIT STOP BLOCK: {len(aborted_audits)} audit subagent(s) for this repository were "
                 f"aborted/killed before completing ({sample_roles}). Re-run the pending audit(s) cleanly or "
                 "report partial/blocked status honestly."
+            ),
+        }
+
+    active = state["activeAuditSubagentsByRepo"].get(repo_key, [])
+    if active and COMPLETION_CLAIM_PATTERN.search(assistant_text) and not BLOCKER_OR_FAIL_PATTERN.search(assistant_text):
+        return {
+            "decision": "continue",
+            "reason": (
+                f"ACTIVE-AUDIT STOP BLOCK: {len(active)} audit(s) still outstanding. "
+                "Reconcile each role separately or report findings and unresolved work."
             ),
         }
 

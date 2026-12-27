@@ -8,6 +8,13 @@ description: >-
 
 # OpenCodex Astra Collaboration Skill
 
+Apply [shared safeguards](../../rules/AGENTS.md) and
+[task routing](../../rules/prepare-delegation.md) immediately on load, before
+acting. Read either rule if absent from context. Keep both active through
+handoffs, mode changes and reporting. Restore them first on resume or reset.
+If unavailable, preserve user scope, permissions and evidence requirements,
+stay solo and disclose the missing rules before dependent work.
+
 For a designated swarm relay, follow **swarm-proxy** instead. Use this skill whenever the user asks to consult, review with, critique, or generate narrative/design/balance content with the **`astra`** (`gpt-6.3-astra`) model.
 
 ## Critical Connection Rules

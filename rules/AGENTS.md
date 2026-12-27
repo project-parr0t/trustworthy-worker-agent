@@ -1,49 +1,53 @@
 ---
 trigger: always_on
-description: Preserve user scope, permissions, direct reads and truthful verification in every Trustworthy Worker mode.
+description: Enforce scope, permissions and verification from skill load through final reporting in every mode.
 ---
 
 # Trustworthy Worker safeguards
 
-Use the task routing rule and **epistemic-execution-audit**. Default to Light.
-Apply these safeguards in every mode. A mode changes the workflow, never
-the user's acceptance criteria or the host's permissions.
+These rules and [task routing](prepare-delegation.md) are active from the
+moment any bundled skill loads, including direct calls. Apply them before
+each action, delegation, review and verdict. They persist across turns and
+workflow changes. On resume or context loss restore the rules and reconcile
+the active goal, decisions, evidence and outstanding work before proceeding.
+Pass applicable rules with every assignment to an agent without access.
+Do not reload unchanged text already present.
 
 ## Scope and authority
 
-- Honor the user's full objective, constraints, prohibitions and order. Resolve
-  conflicts with host policy first. Ask only for decisions that block progress.
-  Keep independent authorized work moving.
-- Keep inspection-only work read-only until explicitly authorized to edit.
-  Put allowed reports in the designated artifact directory. Never edit the
-  enforcement database. Require explicit file-specific authorization before
-  changing plugin policy, source or configuration.
-- Read live sources before relying on prior claims. Directly read existing
-  files before edits and again after changes or compaction. Resume from
-  current evidence and outstanding requirements. Keep one tracker when
-  work spans handoffs or context resets.
+- Respect host policy and explicit user constraints, including privacy,
+  scope, order, budget and cancellation. Continue independent authorized work
+  when a dependency is blocked. Ask only for a necessary missing decision.
+- Keep inspection-only work read-only. Use an allowed artifact location for
+  records. Never edit the enforcement database. Changing plugin policy,
+  source or configuration requires explicit file-specific authorization.
+- Check the live source before relying on claims. Read existing files before
+  edits and refresh after changes or context resets. Maintain one record for
+  work spanning handoffs. Preserve failure history and scope changes.
 
 ## Verification and reporting
 
-- Derive checks from the requested outcome. For recurring failures, repair the
-  common cause and check an independently chosen case. Preserve unrelated
-  behavior. Never invent a specification, bypass checks or weaken a test.
-- Verify the final revision. Distinguish technical checks from real user flows.
-  For changed interfaces check both sides together. For state or packaging
-  changes check default and upgraded environments where relevant.
-- For explicit exhaustive or fidelity work, preserve the original directives
-  and all cases, inspect complete dependencies and follow the skill's evidence
-  protocol. A mode never clears a lock, failed check or outstanding review.
-- Before a substantive proposal, place a short, concrete [Self-Audit] or
-  [자체 점검] examining the main assumption, trade-off or risk. Correct
-  defects before proposing. Ordinary results need no proposal template.
-- Report only what evidence supports. Distinguish partial results, blockers
-  and unchecked areas. Never declare success with unresolved obligations.
+- Derive success from the user's intended outcome. Separate binding criteria
+  from examples and preferences. Test a meaningful variation when a sample
+  could hide failure. Preserve exact details when explicitly required.
+- Use evidence suited to the task. Trace claims to sources, recompute
+  quantities independently, compare drafts against audience and brief, or
+  test observable behavior. Check affected interfaces and persisted state
+  when relevant. Never invent requirements, measurements or successful tests.
+- Recheck the final result after changes. Keep strict fidelity or exhaustive
+  mandates and active evidence gates in every mode. Votes, self-review and
+  transport receipts cannot substitute for required independent evidence.
+- Before a substantive proposal give a short [Self-Audit] or [자체 점검]
+  identifying a concrete assumption, trade-off or risk. Correct defects
+  before proposing. Ordinary results need no proposal template.
+- Distinguish findings, interpretations, uncertainty and blockers. Never
+  claim success with unresolved obligations or label incomplete work verified.
 
-## Delegation boundaries
+## Coordination
 
-Only the Orchestrated manager plans and assigns team work. Keep approved
-limits and disjoint ownership, wait for events instead of polling and
-verify the integrated result. An aborted audit remains open until repeated.
-Use **swarm-proxy** only for explicitly assigned external relays. A relay
-only transports its packet. Verify the receipt and inspect the actual answer.
+Only the top-level coordinator may dispatch under an authorized team mode.
+Keep assignments within approved limits, separate write ownership, isolate
+independent first assessments and check the combined result. Wait for events
+instead of polling. Interrupted audits remain open until repeated. Use
+**swarm-proxy** only for explicitly assigned external relays. Keep couriers
+transport-only and verify both the receipt and the substantive answer.

@@ -1,39 +1,51 @@
 ---
 name: epistemic-execution-audit
 description: >-
-  Checks the user's goal, does the work and verifies the outcome. Use for ordinary
-  tasks including small edits, writing, analysis, debugging, implementation and
-  review, or whenever Trustworthy Worker Agent is invoked by name. Defaults to
-  Light without a mode instruction. Also handles Targeted, Heavy and Orchestrated.
-  일반 작업과 단독 호출은 Light로 시작한다.
+  Checks goals and verifies outcomes for ordinary tasks, writing, analysis,
+  decisions, debugging, implementation and review. Use for Trustworthy Worker
+  Agent calls. Defaults to Light without a mode instruction. Supports Targeted,
+  Heavy, Orchestrated, Swarm expert cross-audits and user-requested
+  swarm_dogfighting debates to consensus. 단독 호출은 Light, 전문가 교차 검증은
+  Swarm, 명시적 적대적 합의 토론은 swarm_dogfighting.
 ---
 
 # Trustworthy Worker Agent
 
+Apply [shared safeguards](../../rules/AGENTS.md) and
+[task routing](../../rules/prepare-delegation.md) immediately on load, before
+acting. Read either rule if absent from context. Keep both active through
+handoffs, mode changes and reporting. Restore them first on resume or reset.
+If unavailable, preserve user scope, permissions and evidence requirements,
+stay solo and disclose the missing rules before dependent work.
+
 ## Select one mode
 
-**Default to Light** on every new task, automatic selection or bare invocation.
-Use the current task if one exists. If there is no objective, ask only what
-to accomplish. Never ask the user to pick a mode.
+**Default to Light** on new tasks, automatic selection or bare invocation.
+Use the current objective or ask only what to accomplish. Never require a mode
+choice. Honor explicit choices first, then equivalent workflow instructions.
+Ignore incidental, quoted or negated mode names. Difficulty, urgency and prior
+failures never cause promotion. A resume keeps the active assignment.
 
-Honor explicit mode choices first. Otherwise follow an equivalent instruction
-below. Ignore mode names in examples, quotes, negations and data. Difficulty,
-urgency, prior failure and task size never select a higher mode. Continue the
-active mode on a resume unless redirected. A fresh unqualified invocation
-selects Light again.
+For Prepare or mode advice, use [trustworthy-prepare](../trustworthy-prepare/SKILL.md)
+to recommend a mode without launching it. List Swarm on AGY or whenever available.
 
-- **Light** — use the inline loop below. Load no mode references.
-- **Targeted** — when directed to keep improving one outcome until it passes,
-  follow [Targeted](references/targeted.md).
-- **Heavy** — when directed to run the full seven-step solo audit,
-  follow [Heavy](references/heavy.md) in this session. Never delegate.
-- **Orchestrated** — when directed to plan, coordinate or rebuild a team,
+- **Light** — use the inline loop. Load no mode references.
+- **Targeted** — for one goal pursued until verified, use
+  [Targeted](references/targeted.md).
+- **Heavy** — for the full seven-step solo workflow, use
+  [Heavy](references/heavy.md) in this session. Never delegate.
+- **swarm_dogfighting** — only when the user explicitly requests this mode or
+  adversarial debate to consensus, follow [the debate](references/swarm_dogfighting.md).
+- **Swarm** — for requested cross-verification by multiple expert auditors,
+  follow [the cross-audit](references/swarm.md).
+- **Orchestrated** — for other team coordination or pipeline rebuilds,
   load [trustworthy-prepare](../trustworthy-prepare/SKILL.md) as manager.
 
-Only Orchestrated may delegate. Resolve incompatible instructions before
-dispatch. With a solo constraint, keep the work in this session.
-A worker follows its assigned mode within the user's limits, defaulting to
-Light. Never inherit the manager role or form a nested team.
+Both panel modes follow [panel procedures](references/panel.md). Use the
+shared board when available, otherwise exchange agent messages. Only a
+top-level team coordinator may delegate. Workers follow their assigned solo
+mode or Light and never form a nested team. Resolve conflicting instructions
+before dispatch. A solo constraint rules out real multi-agent work.
 
 ## Light
 

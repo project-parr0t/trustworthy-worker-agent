@@ -8,6 +8,18 @@ description: >-
 
 # Designated model relays
 
+Apply [shared safeguards](../../rules/AGENTS.md) and
+[task routing](../../rules/prepare-delegation.md) immediately on load, before
+acting. Read either rule if absent from context. Keep both active through
+handoffs, mode changes and reporting. Restore them first on resume or reset.
+If unavailable, preserve user scope, permissions and evidence requirements,
+stay solo and disclose the missing rules before dependent work.
+
+An expert Swarm or swarm_dogfighting request alone never authorizes an
+external call. A courier has no vote or audit role of its own. Supply the
+applicable rules in the approved substantive packet. Never give a transport-only
+agent extra tools or ask it to inspect files.
+
 The coordinator prepares and integrates work. Each Flash worker transports exactly
 one packet. The selected target model does all assigned reasoning and authors the
 complete response. Do not route ordinary workers or unrelated requests through a proxy.

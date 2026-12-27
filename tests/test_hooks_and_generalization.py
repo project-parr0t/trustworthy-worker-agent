@@ -145,17 +145,36 @@ class TestManifestAndHygiene(unittest.TestCase):
             self.assertLess(len(body.encode()), 24000)
             if skill == entry:
                 self.assertRegex(" ".join(description.split()), r"(?i)defaults? to Light\b")
-            for mode in ("Light", "Targeted", "Heavy", "Orchestrated"):
+            for mode in ("Light", "Targeted", "Heavy", "Orchestrated", "Swarm", "swarm_dogfighting"):
                 self.assertIn(mode, body)
             for link in re.findall(r"\]\(([^)]+\.md)\)", body):
                 self.assertTrue((skill.parent / link).is_file(), link)
 
         body = entry.read_text(encoding="utf-8")
         self.assertIn("## Light\n", body)
-        for path in ("references/targeted.md", "references/heavy.md", "../trustworthy-prepare/SKILL.md"):
+        for path in ("references/targeted.md", "references/heavy.md", "../trustworthy-prepare/SKILL.md",
+                     "references/swarm.md", "references/swarm_dogfighting.md", "references/panel.md"):
             self.assertIn(f"]({path})", body)
         heavy = (entry.parent / "references" / "heavy.md").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"(?m)^## (\d+)\.", heavy), list("1234567"))
+
+    def test_rules_apply_before_each_skill_workflow_and_panel_links_resolve(self):
+        rules = ("AGENTS.md", "prepare-delegation.md")
+        for name in rules:
+            rule = (REPO_ROOT / "rules" / name).read_text(encoding="utf-8")
+            self.assertRegex(rule, r"(?m)^trigger: always_on$")
+        for skill in (REPO_ROOT / "skills").glob("*/SKILL.md"):
+            body = skill.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+            first_instruction = body.strip().split("\n\n")[1]
+            for name in rules:
+                self.assertIn(f"](../../rules/{name})", first_instruction, str(skill))
+        refs = REPO_ROOT / "skills" / "epistemic-execution-audit" / "references"
+        for resource in ("swarm.md", "swarm_dogfighting.md", "panel.md"):
+            content = (refs / resource).read_text(encoding="utf-8")
+            links = re.findall(r"\]\(([^)]+)\)", content)
+            self.assertTrue(links)
+            for link in links:
+                self.assertTrue((refs / link).is_file(), link)
 
     def test_no_hardcoded_local_paths_or_uuids(self) -> None:
         uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
@@ -224,7 +243,76 @@ class TestMechanicalHooks(unittest.TestCase):
         self.assertIn("injectSteps", out)
         self.assertIn("epistemic-execution-audit", str(out))
         self.assertIn("Light", str(out))
+        self.assertIn("rules/AGENTS.md", str(out))
+        self.assertIn("rules/prepare-delegation.md", str(out))
         self.assertTrue((self.plugin_data / "state" / "enforcer_state.sqlite3").is_file())
+
+    def test_skill_load_without_session_start_and_context_reset(self):
+        def read(path, error=""):
+            call = {"name": "read_file", "args": {"Path": str(path)}}
+            run_hook(self.base_payload("PostToolUse", toolCall=call, error=error), plugin_data=self.plugin_data)
+
+        def next_call():
+            return run_hook(self.base_payload("PreInvocation", invocationNum=1), plugin_data=self.plugin_data)
+
+        skill = REPO_ROOT / "skills" / "trustworthy-prepare" / "SKILL.md"
+        unrelated = self.workspace / "SKILL.md"
+        unrelated.write_text("Unrelated", encoding="utf-8")
+        read(unrelated)
+        read(skill, "unavailable")
+        self.assertEqual(next_call(), {})
+        read(skill)
+        first = str(next_call())
+        read(skill)
+        self.assertEqual(next_call(), {})
+        self.append_transcript({"type": "CHECKPOINT", "step_index": 40})
+        restored = str(next_call())
+        self.assertEqual(next_call(), {})
+        for message in (first, restored):
+            self.assertIn("rules/AGENTS.md", message)
+            self.assertIn("rules/prepare-delegation.md", message)
+
+    def test_live_auditors_require_separate_clean_reports(self):
+        def hook(event, **kwargs):
+            return run_hook(self.base_payload(event, **kwargs), plugin_data=self.plugin_data)
+
+        members = [{"TypeName": "research", "Role": role, "Prompt": "Inspect independently."}
+                   for role in ("Auditor A", "Auditor B")]
+        hook("PostToolUse", toolCall={"name": "invoke_subagent", "args": {"Subagents": members}})
+        self.append_transcript({"role": "assistant", "content": "All tests passed."})
+        self.assertIn("ACTIVE_AUDITS(2)", str(hook("PreInvocation")))
+        self.assertIn("ACTIVE-AUDIT STOP BLOCK", str(hook("Stop")))
+
+        def report(role, detail=""):
+            path = self.artifacts / f"audit-{role}.md"
+            path.write_text(f"AUDIT_ROLE: {role}\n{detail}VERDICT: PASS\n", encoding="utf-8")
+            hook("PostToolUse", toolCall={"name": "write_file", "args": {"Path": str(path)}})
+
+        report("Auditor A", "VERDICT: FAIL\n")
+        self.assertIn("ACTIVE_AUDITS(2)", str(hook("PreInvocation")))
+        report("Auditor A")
+        report("Auditor A")
+        report("Auditor C")
+        self.assertIn("ACTIVE_AUDITS(1)", str(hook("PreInvocation")))
+        self.assertIn("ACTIVE-AUDIT STOP BLOCK", str(hook("Stop")))
+        report("Auditor B")
+        self.assertNotIn("ACTIVE_AUDITS", str(hook("PreInvocation")))
+        self.assertEqual(hook("Stop"), {"decision": "allow"})
+
+    def test_panel_bookkeeping_cannot_verify_an_edit(self):
+        def post(name, **args):
+            run_hook(self.base_payload("PostToolUse", toolCall={"name": name, "args": args}),
+                     plugin_data=self.plugin_data)
+
+        post("write_file", Path=str(self.workspace / "sample.py"))
+        self.append_transcript({"role": "assistant", "content": "Completed."})
+        for command in ("python skills/epistemic-execution-audit/scripts/panel_record.py report.json",
+                        r"python tools\checks\panel_record.py report.json"):
+            post("run_command", CommandLine=command)
+            result = run_hook(self.base_payload("Stop"), plugin_data=self.plugin_data)
+            self.assertIn("UNVERIFIED-EDIT STOP BLOCK", str(result))
+        post("run_command", CommandLine="python tools/test_sample.py")
+        self.assertEqual(run_hook(self.base_payload("Stop"), plugin_data=self.plugin_data), {"decision": "allow"})
 
     def test_bare_call_defaults_once_without_overriding_arguments_or_task_data(self) -> None:
         def invoke(prompt, number=0):

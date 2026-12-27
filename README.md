@@ -13,6 +13,8 @@ The default is **Light**, including small edits, writing, analysis and review.
 | **[Targeted](skills/epistemic-execution-audit/references/targeted.md)** | `/epistemic-execution-audit Targeted Fix the failing import until it passes the stated checks.` | One goal and a fixed acceptance check. Change the approach and retry without an attempt cap until verified or genuinely blocked. |
 | **[Heavy](skills/epistemic-execution-audit/references/heavy.md)** | `/epistemic-execution-audit Heavy Audit this migration in one session.` | One agent runs all seven steps, including a challenge to its own evidence. No subagents or model relays. |
 | **[Orchestrated](skills/trustworthy-prepare/SKILL.md)** | `/epistemic-execution-audit Orchestrated Plan a team for the migration.` | A manager assigns a mode, domain skills, effort, inputs, ownership and checks to each worker, then verifies the combined result. |
+| **[Swarm](skills/epistemic-execution-audit/references/swarm.md)** | `/epistemic-execution-audit Swarm Cross-check this plan for feasibility and accessibility.` | At least two independent auditors with distinct expertise exchange challenges and verify each other's findings. Disagreement may remain. |
+| **[swarm_dogfighting](skills/epistemic-execution-audit/references/swarm_dogfighting.md)** | `/epistemic-execution-audit swarm_dogfighting Debate the plan from the organizer's and participants' perspectives until agreement.` | Participants defend different briefs, rebut, revise and explicitly agree on the same final candidate. Only an explicit user request activates this mode. |
 
 Calling `/epistemic-execution-audit` alone selects Light for the current goal.
 Without a goal the agent asks what to do. Explicit workflow instructions take
@@ -26,12 +28,77 @@ review remains pending if a solo agent cannot obtain it.
 달성할 때까지 개선하려면 **Targeted**, 한 세션에서 7단계 검증을 모두
 수행하려면 **Heavy**, 작업을 나눠 맡기려면 **Orchestrated**를 지정하세요.
 
+## Prepare and choose a mode
+
+Use `/trustworthy-prepare` with your goal to get one recommendation, a reason
+and relevant alternatives. Prepare does not start work by itself. The manager
+includes Swarm on AGY or any host capable of running the panel, even when
+Light is recommended. It identifies two useful perspectives and the available
+communication channel. A restricted option is labeled unavailable.
+The adversarial debate mode requires explicit user direction.
+
+> /trustworthy-prepare 출시 공지를 검토할 모드를 추천해 줘. 정확한 가격 표기와
+> 처음 읽는 사람이 이해할 수 있는지가 중요해. 실행은 하지 마.
+
+AGY에서는 가벼운 작업에도 Swarm을 선택지에 포함합니다. 다른 환경에서도
+독립된 에이전트 두 명 이상이 상호 검증할 수 있으면 Swarm을 제안합니다.
+추천만 요청하면 보드를 만들거나 에이전트를 호출하지 않습니다.
+
+## Expert review and adversarial debate
+
+**Swarm**은 서로 다른 전문 관점의 감사자 2명 이상이 독립적으로 판단하고
+서로의 근거를 검증합니다. 합의가 없어도 확인된 문제와 남은 이견을 보고합니다.
+
+**swarm_dogfighting**은 사용자가 명시적으로 요청한 경우에만 시작합니다.
+사용자가 제시한 관점과 조건을 참가자별로 나누고, 서로의 주장에 반론과
+근거를 제시합니다. 최종안이 바뀌면 전원이 다시 판단합니다. 이견이
+남았거나 누군가 답하지 않으면 합의로 처리하지 않습니다.
+
+The [shared procedure](skills/epistemic-execution-audit/references/panel.md)
+requires real participants, independent openings and a connected exchange of
+challenges and replies. The moderator checks each decision against the same
+candidate. A plan-only request starts no sessions. Neither mode automatically
+authorizes external services. `swarm-proxy` relays approved packets only.
+
+Both modes **use the shared board whenever available**. On
+[native AGY Swarm](https://antigravity.google/docs/swarm/) post briefs,
+readiness, exchanges and decisions on the live board. Collect readiness
+before disclosing independent opening positions. If a board is unavailable,
+record why and use direct agent messages or coordinator-relayed exchanges.
+If neither works, report the blocker. A record alone cannot simulate a panel.
+
+Use the [offline checker](skills/epistemic-execution-audit/scripts/panel_record.py)
+for the final round from the plugin root.
+
+```sh
+python -B skills/epistemic-execution-audit/scripts/panel_record.py "<artifact-directory>/round.json"
+```
+
+`COMPLETE` for Swarm describes the exchange and allows open objections.
+`CONSENSUS` requires explicit agreement from each recorded participant,
+the same revision and no open challenges. A missing reply, split group,
+stale decision or invalid record produces `BLOCKED` and a nonzero exit.
+The checker cannot authenticate speakers, reconstruct omitted participants
+or verify evidence. The moderator must compare records to the real roster
+and the actual exchanges. Neither result clears an outstanding audit.
+For each tracked audit use a unique role and a separate
+[audit report](skills/epistemic-execution-audit/references/swarm.md#tracked-audits).
+The hook surfaces pending roles as `ACTIVE_AUDITS` and challenges premature
+completion claims. Report failed checks as findings, without asserting a pass.
+
 ## How activation works
 
 [Antigravity discovers skills](https://antigravity.google/docs/skills/) by
 name and description. The [always-on rule](rules/prepare-delegation.md) and
 `SessionStart` direct new tasks to the entry skill. If the hook receives the
 literal skill or plugin name alone, `PreInvocation` reinforces Light once.
+
+Every bundled skill starts by applying [shared safeguards](rules/AGENTS.md)
+and [routing](rules/prepare-delegation.md). Keep the plugin layout intact.
+Both rules remain active through dispatch, handoffs, context resets and final
+reporting. If the host skipped session startup, a successful direct read of
+a bundled skill triggers a reminder before the next invocation. The hook
+restores this reminder after a context reset without repeating it every turn.
 Natural-language selection and loading the skill body still depend on the
 host and model. No hook dispatches a team or changes permissions.
 
@@ -42,20 +109,18 @@ aspect ratio or equality adjective alone does not request a fidelity audit.
 
 ## Prepare a team
 
-Use **Orchestrated** for explicit coordination. The existing
-[`trustworthy-prepare`](skills/trustworthy-prepare/SKILL.md) command also
-requests a team plan. Adding or replacing a member mid-task does not restart
-planning.
+Use **Orchestrated** for explicit coordination. Ask
+[`trustworthy-prepare`](skills/trustworthy-prepare/SKILL.md) for a mode
+recommendation or a team plan. Adding or replacing a member mid-task
+does not restart planning.
 
 > Use trustworthy-prepare to plan changes across three packages. Keep at most
 > three subagents active, including monitoring. Prioritize speed within that
 > limit and show me the plan before starting.
 
-The coordinator estimates Planner, Verifier, Worker, Auditor, Meta-Auditor
-and Monitor counts, separates conditional reviews from the initial total,
+The coordinator selects roles by need, separates conditional reviews from the initial total,
 and proposes a peak and dispatch order. Small tasks can stay solo. Teams
-start only after acceptance. On AGY, the coordinator offers [native Swarm](https://antigravity.google/docs/swarm/)
-and uses it first when accepted. External model relays remain opt-in.
+start only after acceptance. External model relays remain opt-in.
 
 The Monitor checks each open session for missing reports and stalled work.
 The default interval is five minutes. Timed checks require host wakeups and
@@ -130,7 +195,11 @@ trustworthy-worker-agent/
 │   │   └── scripts/relay.py                      # One-shot run and offline verification
 │   ├── epistemic-execution-audit/
 │   │   ├── SKILL.md                              # Entry point, Light loop and mode selection
+│   │   ├── scripts/panel_record.py               # Offline final-round validation
 │   │   └── references/
+│   │       ├── panel.md                          # Shared roster, exchange and evidence rules
+│   │       ├── swarm.md                          # Independent expert cross-audit
+│   │       ├── swarm_dogfighting.md              # Adversarial debate with unanimous assent
 │   │       ├── targeted.md                       # One goal, evidence-driven iteration
 │   │       ├── heavy.md                          # Seven mandatory steps in one session
 │   │       ├── anti_bypass_rubric.md             # Counterexamples and verifier checks
@@ -145,6 +214,7 @@ trustworthy-worker-agent/
 │   ├── evidence_gate.py                          # Persistent fidelity evidence checks
 │   └── enforce_trustworthy_worker.py             # Zero-dependency Python 3 + SQLite mechanical enforcer
 └── tests/
+    ├── test_panel.py                             # Peer exchange, dissent and revision checks
     ├── test_evidence_gate.py                    # Scope, review and evidence retention
     ├── test_hooks_and_generalization.py          # Lifecycle and workspace checks
     └── test_swarm_proxy.py                       # Offline relay, concurrency and mixed-agent tests
@@ -178,9 +248,14 @@ in an enabled host, start fresh conversations and inspect the skill reads.
 - Call the entry skill alone. Expect Light and only a question about the goal.
 - Ask for an ordinary edit without naming the plugin. Expect the entry skill
   and no manager or audit references. Repeat with a mode name in quoted data.
-- Try the three explicit alternatives above. Check for a changed strategy
+- Try Targeted, Heavy and Orchestrated. Check for a changed strategy
   after a failed attempt, seven steps without delegation, or per-worker
   assignments without unapproved launches, respectively.
+- In Prepare compare a small AGY task, a non-AGY panel with messaging only,
+  and a single-agent host. Confirm the recommendation and Swarm availability.
+- In Swarm check that actual auditors challenge one another. Ask for a
+  separate swarm_dogfighting round and introduce an unresolved objection.
+  Verify the moderator withholds consensus until everyone accepts a revision.
 
 ## 전수 검증과 결과 제출
 

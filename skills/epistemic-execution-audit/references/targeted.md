@@ -7,9 +7,10 @@ goals compete without a primary one, resolve the priority before optimizing.
 ## Define success before iterating
 
 Identify the observable end state, authoritative basis, relevant environment
-and conditions that must stay true. Capture a baseline through the real entry
-point where possible. For qualitative work, derive concrete checks from the
-brief. Do not invent a numerical threshold or optimize an incidental score.
+and conditions that must stay true. Compare an existing result with the goal.
+For a new result, use the first candidate as the baseline. For qualitative
+work, derive concrete checks from the brief. Do not invent a numerical
+threshold or optimize an incidental score.
 If an example illustrates a rule, reserve an unseen variation or counterexample
 for the final check. For an exact one-off deliverable, respect its exact scope.
 
@@ -20,8 +21,8 @@ for the final check. For an exact one-off deliverable, respect its exact scope.
    the goal, proceed to final verification without unnecessary changes.
 2. Form a testable explanation. Choose an observation that could refute it,
    then make the smallest authorized change to the responsible cause.
-3. Rerun the acceptance check and affected regression checks. Preserve evidence
-   of the attempt, its effect and what remains. Revert only your own ineffective
+3. Review the revised outcome and check what else the change affected.
+   Record the attempt, its effect and what remains. Revert only your own ineffective
    changes when safe. Never erase a failure or move the goalposts.
 4. If progress stalls, change the hypothesis, reduce the reproducer, inspect
    another source or use a different measurement. Retry unchanged only when
