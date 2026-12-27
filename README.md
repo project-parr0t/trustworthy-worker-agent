@@ -129,3 +129,16 @@ git clone https://github.com/project-parr0t/trustworthy-worker-agent .agents/plu
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+
+## 전수 검증과 결과 제출
+
+전수 검증이나 의미론적 동등성을 명시한 작업에서는 사용자 지시 원문을 보존합니다. 추가 요청마다 새 사례를 연결하고 각 사례의 실제 입력, 기대 결과, 관측 결과, 실행한 빌드와 독립 검토 근거를 남겨 주세요. 기존 사례나 실패한 회차를 삭제할 수 없습니다. 일반 작업에는 이 제출 절차가 필요하지 않습니다.
+
+기본 파일은 작업 루트의 trustworthy-evidence.json입니다. 별도 경로를 사용하시면 최초 실행 전 TWA_EVIDENCE_FILE을 지정해 주세요. 같은 작업에서 모든 훅과 검사기가 같은 경로와 TWA_STATE_DB를 사용해야 합니다.
+
+    python -B hooks/enforce_trustworthy_worker.py check-evidence ./trustworthy-evidence.json
+
+검사 결과는 JSON으로 출력됩니다. PASS와 종료 코드 0이 함께 있어야 합니다. 누락된 항목은 reasons에 표시됩니다. 호스트에서 차단한 작업은 해당 원인을 바로잡은 뒤 다시 검사해 주세요. 제출할 수 없을 때는 BLOCKED와 남은 근거를 명시합니다. 일반 확인 창을 추가하지 않습니다.
+
+[작성 규격과 예시](skills/epistemic-execution-audit/references/directive_ledger_template.md)와 tests/test_evidence_gate.py에 재현 가능한 예시가 있습니다. 로컬 기록은 관찰자가 실제로 독립적이었는지 인증하지 못합니다. 저장소 외부의 실행이나 호스트가 전달하지 않은 대화도 자동으로 검사할 수 없습니다.

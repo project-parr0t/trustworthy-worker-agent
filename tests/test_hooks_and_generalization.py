@@ -700,13 +700,14 @@ class TestMechanicalHooks(unittest.TestCase):
             ),
             plugin_data=self.plugin_data,
         )
-        self.assertEqual(
-            run_hook(
-                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
+        # A green test or an audit headline clears its own guard only.
+        pending = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
         )
+        self.assertEqual(pending["decision"], "continue")
+        self.assertIn("FIDELITY EVIDENCE STOP BLOCK", pending["reason"])
+        self.assertIn("MISSING_LEDGER", pending["reason"])
 
     def test_subagent_read_only_block_prompt_loophole_and_workspace_mutation_detection(self) -> None:
         self.init_git_repo()
@@ -807,13 +808,14 @@ class TestMechanicalHooks(unittest.TestCase):
             self.base_payload("PostToolUse", toolCall={"id": "sa-test", "name": "run_command", "args": {"CommandLine": "python -m unittest"}}),
             plugin_data=self.plugin_data,
         )
-        self.assertEqual(
-            run_hook(
-                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
+        # A green test or an audit headline clears its own guard only.
+        pending = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
         )
+        self.assertEqual(pending["decision"], "continue")
+        self.assertIn("FIDELITY EVIDENCE STOP BLOCK", pending["reason"])
+        self.assertIn("MISSING_LEDGER", pending["reason"])
 
     def test_aborted_audit_subagent_blocks_completion_and_is_repo_scoped(self) -> None:
         self.init_git_repo(self.workspace)
@@ -883,18 +885,19 @@ class TestMechanicalHooks(unittest.TestCase):
 
         # Clean PASS report clears abortedAuditsByRepo
         pass_report = self.artifacts / "R2_parity_audit.md"
-        pass_report.write_text("# Audit\n\n100% transitive bodies verified.\n\nVERDICT: PASS\n", encoding="utf-8")
+        pass_report.write_text("# Audit\nAUDIT_ROLE: Module Parity Auditor\n\n100% transitive bodies verified.\n\nVERDICT: PASS\n", encoding="utf-8")
         run_hook(
             self.base_payload("PostToolUse", toolCall={"id": "r2", "name": "run_command", "args": {"CommandLine": f'python aud.py --out "{pass_report}"'}}),
             plugin_data=self.plugin_data,
         )
-        self.assertEqual(
-            run_hook(
-                self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
-                plugin_data=self.plugin_data,
-            )["decision"],
-            "allow",
+        # A green test or an audit headline clears its own guard only.
+        pending = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
         )
+        self.assertEqual(pending["decision"], "continue")
+        self.assertIn("FIDELITY EVIDENCE STOP BLOCK", pending["reason"])
+        self.assertIn("MISSING_LEDGER", pending["reason"])
 
     def test_manage_task_polling_loop_blocked_and_reset_by_productive_work(self) -> None:
         # Missing Action -> fail-closed deny
@@ -1016,7 +1019,7 @@ class TestMechanicalHooks(unittest.TestCase):
             self.assertEqual(stop_bo["decision"], "continue", f"build_only must not clear strict lock: {build_cmd}")
             self.assertIn("BUILD-ONLY-VERIFICATION STOP BLOCK", stop_bo["reason"])
 
-        # Unverified packaging produces one agent warning across the whole batch.
+        # Strict fidelity requests block packaging without prompting the user.
         for pkg_cmd in (
             "pyinstaller app.spec",
             "jpackage --name app",
@@ -1028,28 +1031,33 @@ class TestMechanicalHooks(unittest.TestCase):
                 self.base_payload("PreToolUse", toolCall={"id": f"pkg-{pkg_cmd[:5]}", "name": "run_command", "args": {"CommandLine": pkg_cmd}}),
                 plugin_data=self.plugin_data,
             )
-            self.assertEqual(res_pkg, {"decision": "allow"})
+            self.assertEqual(res_pkg["decision"], "deny")
+            self.assertIn("FIDELITY RELEASE BLOCK", res_pkg["reason"])
         notice = self.base_payload("PreInvocation", invocationNum=1)
-        self.assertEqual(str(run_hook(notice, plugin_data=self.plugin_data)).count("UNVERIFIED-PACKAGING GUARD"), 1)
+        self.assertNotIn("UNVERIFIED-PACKAGING GUARD", str(run_hook(notice, plugin_data=self.plugin_data)))
         self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})
         still_blocked = run_hook(self.base_payload("Stop", continuationActive=False), plugin_data=self.plugin_data)
         self.assertEqual(still_blocked["decision"], "continue")
 
-        # Passing test_suite clears both Stop block and packaging guard!
+        # Passing tests still require an independently reviewed ledger.
         run_hook(
             self.base_payload("PostToolUse", toolCall={"id": "ts-ok", "name": "run_command", "args": {"CommandLine": "python -m unittest discover -s . -v"}}),
             plugin_data=self.plugin_data,
         )
-        self.assertEqual(
-            run_hook(self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False), plugin_data=self.plugin_data)["decision"],
-            "allow",
+        # A green test or an audit headline clears its own guard only.
+        pending = run_hook(
+            self.base_payload("Stop", terminationReason="NO_TOOL_CALL", continuationActive=False),
+            plugin_data=self.plugin_data,
         )
+        self.assertEqual(pending["decision"], "continue")
+        self.assertIn("FIDELITY EVIDENCE STOP BLOCK", pending["reason"])
+        self.assertIn("MISSING_LEDGER", pending["reason"])
         self.assertEqual(
             run_hook(
                 self.base_payload("PreToolUse", toolCall={"id": "pkg-ok", "name": "run_command", "args": {"CommandLine": "jpackage --name app"}}),
                 plugin_data=self.plugin_data,
             )["decision"],
-            "allow",
+            "deny",
         )
 
         self.assertEqual(run_hook(notice, plugin_data=self.plugin_data), {})

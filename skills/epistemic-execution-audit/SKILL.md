@@ -122,3 +122,12 @@ Zero-omission completeness governs **what is inspected**, not verbose prose repe
    - Map every item in the Directive Ledger to directly observed verification evidence.
    - Report exact commands run, exit codes, observed outputs, coverage scope, and any remaining risks or unverified boundaries.
    - Never declare completion if any directive remains unverified or partially satisfied.
+
+
+## Exhaustive and fidelity tasks
+
+Keep every user directive verbatim, including follow-ups. Map each to concrete cases before work. Reconcile the inventory against an independent enumeration and account for nested objects, inaccessible paths and shared consumers. Carry interrupted workers, discrepancies and earlier cases forward. Give each worker the full protocol and a disjoint write scope. An interrupted reviewer remains outstanding until the work is inspected and independently repeated.
+
+Record expected and observed transitions over production input, intermediate states, user-visible output, failure paths, timing, restart and persistence as applicable. Include hit regions and clipping, visual composition, identity, orientation, interaction priority and sound routing when relevant. Preserve the baseline, reproduce, repair the shared cause and repeat the full matrix on the same candidate. Repeated identical failures require a change in method or an independent recheck.
+
+Use the persistent trustworthy-evidence.json ledger and the check-evidence command for strict work. Every required case needs a current, distinct review. Treat missing evidence, unverifiable coverage, aborted jobs, injected states, suppressed failures and failed tests as BLOCKED. An inventory, a screenshot, a passing isolated test or an aggregate score cannot discharge a production case. Report remaining blockers accurately even when the host ends continuation. Require the domain verifier's own approval before publishing.

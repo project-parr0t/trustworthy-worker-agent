@@ -44,6 +44,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import evidence_gate
+else:
+    import evidence_gate
+
 SCHEMA_VERSION = 6
 MAX_RECEIPTS = 5000
 MAX_PENDING_SHELL = 200
@@ -533,6 +538,7 @@ def default_state(conv_id: str) -> dict[str, Any]:
         "consecutiveFailedVerifies": 0,
         "recentFixerSubagentCount": 0,
         "readOnlyViolation": "",
+        "evidenceScopes": {},
         "lockedDirectives": [],
         "verificationEvidence": [],
     }
@@ -544,6 +550,7 @@ def validate_loaded_state(loaded: Any, conv_id: str) -> dict[str, Any]:
     if loaded.get("conversationId") != conv_id:
         raise ValueError("State conversationId mismatch")
     for dict_key in (
+        "evidenceScopes",
         "readReceipts",
         "incompleteAuditReports",
         "activeAuditSubagentsByRepo",
@@ -589,7 +596,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     )
 
 
-def run_transactional(conv_id: str, fn) -> dict[str, Any]:
+def run_transactional(conv_id: str | None, fn) -> dict[str, Any]:
     """Execute load -> mutate -> save atomically inside an immediate SQLite transaction with busy retry."""
     db_path = get_state_db_path()
     last_exc: Exception | None = None
@@ -598,6 +605,10 @@ def run_transactional(conv_id: str, fn) -> dict[str, Any]:
         try:
             init_db(conn)
             conn.execute("BEGIN IMMEDIATE")
+            if conv_id is None:
+                result = fn(conn)
+                conn.execute("COMMIT")
+                return result
             row = conn.execute(
                 "SELECT schema_version, state_json FROM conversation_state WHERE conversation_id = ?",
                 (conv_id,),
@@ -607,7 +618,7 @@ def run_transactional(conv_id: str, fn) -> dict[str, Any]:
             else:
                 _, raw_json = row
                 state = validate_loaded_state(json.loads(raw_json), conv_id)
-            result = fn(state)
+            result = fn(state, conn)
             conn.execute(
                 """
                 INSERT INTO conversation_state (conversation_id, schema_version, state_json)
@@ -776,7 +787,7 @@ def classify_protected_policy_resource(path_str: str, cwd: str) -> str:
         return "plugin_source"
     if "/trustworthy-worker-agent/" in lower_posix:
         base = os.path.basename(lower_posix)
-        if base in {"hooks.json", "enforce_trustworthy_worker.py", "agents.md", "plugin.json", "skill.md"}:
+        if base in {"hooks.json", "enforce_trustworthy_worker.py", "evidence_gate.py", "agents.md", "plugin.json", "skill.md"}:
             return "plugin_source"
     return ""
 
@@ -1002,7 +1013,7 @@ def command_denial(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -
         or bool(re.search(r"(?:trustworthy-worker-agent|\.gemini[/\\]config[/\\]config\.json)", cmd, re.IGNORECASE))
     )
     if touches_policy_shell and any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
-        protected_names = ("hooks.json", "enforce_trustworthy_worker.py", "agents.md", "plugin.json", "skill.md", "config.json")
+        protected_names = ("hooks.json", "enforce_trustworthy_worker.py", "evidence_gate.py", "agents.md", "plugin.json", "skill.md", "config.json")
         mentioned = [
             n for n in protected_names if re.search(rf"(?<![a-z0-9_.-]){re.escape(n)}(?![a-z0-9_.-])", cmd_lower)
         ]
@@ -1220,39 +1231,46 @@ def inspect_audit_report_completeness(resolved_path: str) -> tuple[bool, str]:
     return True, ""
 
 
-def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], seq: int, cwd: str = "") -> None:
+def record_audit_report_inspection(resolved_path: str, state: dict[str, Any], seq: int, cwd: str,
+                                   scoped: bool) -> None:
     is_report, reason = inspect_audit_report_completeness(resolved_path)
     if not is_report:
         return
     key = normalize_audit_report_key(resolved_path)
     incomplete = dict(state.get("incompleteAuditReports") or {})
+    try:
+        text = Path(resolved_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if scoped and (not text or re.search(r"\bVERDICT\s*:\s*FAIL\b", text, re.I)):
+        reason = "Unreadable audit or unresolved FAIL verdict"
     if reason:
         incomplete[key] = {"path": resolved_path, "reason": reason, "seq": seq}
     else:
         incomplete.pop(key, None)
         # Only a clean PASS report (not an honest FAIL report) clears aborted/pending audit obligations.
-        try:
-            text = Path(resolved_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
         if AUDIT_PASS_VERDICT_PATTERN.search(text):
-            repo_key = repo_state_key(cwd) if cwd else repo_state_key(os.path.dirname(resolved_path))
+            repo_key = repo_state_key(cwd)
             # The host exposes request roles, but no reliable child IDs in PostToolUse.
             # Keep unlabelled reports compatible only for an unambiguous legacy audit.
             labels = re.findall(r"^AUDIT_ROLE:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE)
             groups = ("abortedAuditsByRepo", "activeAuditSubagentsByRepo")
             count = sum(len(state.get(g, {}).get(repo_key, [])) for g in groups)
+            matched = False
             for group in groups:
                 audits = state.get(group, {})
                 entries = audits.get(repo_key, [])
                 for index, item in enumerate(entries):
-                    legacy_single = (not labels and count == 1 and not item.get("scoped")
+                    legacy_single = (not scoped and not labels and count == 1 and not item.get("scoped")
                                      and item.get("type") not in RELAY_TYPES)
                     if legacy_single or labels == [item.get("role")]:
                         entries.pop(index)
+                        matched = True
                         break
                 if not entries:
                     audits.pop(repo_key, None)
+                if matched:
+                    break
     state["incompleteAuditReports"] = incomplete
 
 
@@ -1274,12 +1292,64 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
     }
 
 
-def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def workspace_key(payload: dict[str, Any]) -> str:
+    cwd = str(payload.get("cwd") or "")
+    roots = payload.get("workspacePaths") or []
+    root = next((r for r in roots if isinstance(r, str) and is_subpath(cwd, r)), cwd)
+    return resolve_path(root or os.getcwd())
+
+
+def fidelity_file(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> Path | None:
+    """Pin per conversation and workspace. Never infer a scope from a stray file."""
+    cwd = str(payload.get("cwd") or "")
+    key = workspace_key(payload)
+    scopes = state["evidenceScopes"]
+    prompt = str(payload.get("lastUserInput") or "")
+    mandate = bool(evidence_gate.FIDELITY.search(prompt))
+    explicit = os.environ.get("TWA_EVIDENCE_FILE", "").strip()
+    if key not in scopes and not (mandate or explicit):
+        return None
+    if key not in scopes:
+        scopes[key] = str(evidence_gate.location(key))
+    path = Path(scopes[key])
+    if explicit and evidence_gate.location(key) != path:
+        raise ValueError("Fidelity ledger path changed during an active workflow")
+    first = payload["hookEventName"] == "PreInvocation" and not payload.get("invocationNum")
+    neutral = re.fullmatch(r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*",
+                           prompt.strip(), re.I)
+    if mandate or (first and prompt.strip() and not neutral):
+        evidence_gate.journal(conn, path, prompt)
+    repo_key = repo_state_key(cwd) if state["activeAuditSubagentsByRepo"] or state["abortedAuditsByRepo"] else ""
+    reasons = []
+    if state.get("activeAuditSubagentsByRepo", {}).get(repo_key):
+        reasons.append("ACTIVE_AUDIT")
+    if state.get("abortedAuditsByRepo", {}).get(repo_key):
+        reasons.append("ABORTED_AUDIT")
+    if state.get("incompleteAuditReports"):
+        reasons.append("INCOMPLETE_AUDIT")
+    if state.get("failedTestsPending"):
+        reasons.append("FAILED_TESTS")
+    if state.get("readOnlyViolation"):
+        reasons.append("READ_ONLY_VIOLATION")
+    if state["lastCodeEditSeq"] > state["lastCodeVerifySeq"]:
+        reasons.append("UNVERIFIED_EDITS")
+    if state["lastCodeVerifyFailedSeq"] > state["lastCodeVerifySeq"]:
+        reasons.append("FAILED_VERIFICATION")
+    post = payload["hookEventName"] == "PostToolUse"
+    invalidate = post and (state["lastCodeEditSeq"] == state["seq"] > 0 or
+                           bool({"ABORTED_AUDIT", "INCOMPLETE_AUDIT", "FAILED_VERIFICATION"} & set(reasons)))
+    evidence_gate.track_host(conn, path, state["conversationId"], reasons, invalidate)
+    return path
+
+
+def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
     invocation_num = int(payload.get("invocationNum") or 0)
     user_input = str(payload.get("lastUserInput") or "")
     cwd = str(payload.get("cwd") or "")
     compaction_detected, cp_step = detect_compaction_or_rotation(payload, state)
     sync_subagent_workspace_mutation(cwd, state, int(state.get("seq", 0)))
+
+    ledger = fidelity_file(payload, state, conn)
 
     # Drain fixed, per-batch warnings once. A denied host operation may never run.
     notices: list[str] = []
@@ -1304,6 +1374,12 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any]) -> dic
                         user_input.strip(), re.IGNORECASE):
             directives.extend(tag for tag in state.get("lockedDirectives", [])
                               if tag != "READ_ONLY_AUDIT_LOCK" and tag not in directives)
+        if ledger:
+            if "FIDELITY_LOCK" not in directives:
+                directives.append("FIDELITY_LOCK")
+            report = evidence_gate.check(conn, ledger)
+            notices.append(f"FIDELITY EVIDENCE {report['status']}: {ledger}. "
+                           + " | ".join(report["reasons"][:3]))
         state["lockedDirectives"] = directives
         if directives:
             notices.append(
@@ -1381,7 +1457,7 @@ def subagent_specs(args: dict[str, Any]) -> list[tuple[str, str, str]]:
     return result
 
 
-def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
     detect_compaction_or_rotation(payload, state)
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
@@ -1460,8 +1536,15 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         denial = command_denial(cmd, user_input, state, cwd)
         if denial:
             return {"decision": "deny", "reason": denial}
-        if is_packaging_command(cmd) and collect_unverified_packaging_reasons(cwd, state):
-            state["packagingRequestedBeforeVerification"] = True
+        ledger = fidelity_file(payload, state, conn)
+        if is_packaging_command(cmd) or (ledger and evidence_gate.RELEASE.search(cmd)):
+            reasons = collect_unverified_packaging_reasons(cwd, state)
+            if ledger:
+                reasons.extend(evidence_gate.check(conn, ledger)["reasons"])
+                if reasons:
+                    return {"decision": "deny", "reason": "FIDELITY RELEASE BLOCK: " + " | ".join(reasons[:5])}
+            elif reasons:
+                state["packagingRequestedBeforeVerification"] = True
 
         # An allow decision delegates to AGY. Never override the user's permission policy.
         pre_digest, pre_complete = compute_workspace_revision(cwd)
@@ -1568,7 +1651,7 @@ def handle_pre_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     return {"decision": "allow"}
 
 
-def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
     tool_call = payload.get("toolCall") or {}
     if not isinstance(tool_call, dict):
         return {}
@@ -1580,6 +1663,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
     error_text = str(payload.get("error") or "").strip()
     cwd = str(payload.get("cwd") or "")
 
+    scoped = workspace_key(payload) in state["evidenceScopes"]
     seq = int(state.get("seq", 0)) + 1
     state["seq"] = seq
     current_epoch = int(state.get("contextEpoch", 1))
@@ -1632,7 +1716,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 mod_map[repo_key] = cur_list[-50:]
                 state["modifiedExistingTestsByRepo"] = mod_map
             if has_strict_fidelity_lock(state) or state.get("abortedAuditsByRepo") or state.get("activeAuditSubagentsByRepo"):
-                record_audit_report_inspection(resolved, state, seq, cwd)
+                record_audit_report_inspection(resolved, state, seq, cwd, scoped)
 
     elif tool_name in SUBAGENT_INVOKE_TOOLS and not error_text:
         reset_task_poll_tracker(state)
@@ -1705,7 +1789,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
         # Inspect candidate audit outputs before accounting for verification commands.
         if not error_text and (has_strict_fidelity_lock(state) or state.get("abortedAuditsByRepo") or state.get("activeAuditSubagentsByRepo")):
             for out_report in extract_command_output_report_paths(cmd, cwd):
-                record_audit_report_inspection(out_report, state, seq, cwd)
+                record_audit_report_inspection(out_report, state, seq, cwd, scoped)
 
         verify_kind = classify_verification_command(cmd)
         if verify_kind in {"test_suite", "build_only"}:
@@ -1761,12 +1845,13 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                         "revisionComplete": post_complete,
                     }
                 )
-            state["verificationEvidence"] = evidence[-50:]
+            state["verificationEvidence"] = evidence if state["evidenceScopes"] or scoped else evidence[-50:]
 
+    fidelity_file(payload, state, conn)
     return {}
 
 
-def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def handle_stop(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
     # Host-bounded recovery: Antigravity sets continuationActive=true after one Stop continuation.
     # Unresolved obligations remain persisted in SQLite and are resurfaced on the next turn.
     if payload.get("continuationActive"):
@@ -1867,6 +1952,19 @@ def handle_stop(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any
                 ),
             }
 
+    ledger = fidelity_file(payload, state, conn)
+    if ledger:
+        # A missing transcript or an unfamiliar success phrase is not an exemption.
+        claim = evidence_gate.CLAIM.search(assistant_text) or COMPLETION_CLAIM_PATTERN.search(assistant_text)
+        partial = evidence_gate.BLOCKER.search(assistant_text) or assistant_text.strip().endswith("?")
+        if claim or not partial:
+            reasons = evidence_gate.check(conn, ledger)["reasons"]
+            if last_code_edit > last_verify or (last_code_edit > 0 and rev_stale) or last_verify_failed > last_verify:
+                reasons.append("STALE_OR_FAILED_VERIFICATION")
+            if reasons:
+                return {"decision": "continue", "reason": "FIDELITY EVIDENCE STOP BLOCK: "
+                        + " | ".join(reasons[:5]) + ". Recheck evidence or report BLOCKED."}
+
     # 5. Block substantive proposals missing a preceding visible [자체 점검] / [Self-Audit].
     audit_ok, audit_reason = has_valid_preceding_self_audit(assistant_text)
     if not audit_ok:
@@ -1880,15 +1978,15 @@ def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
     conv_id = str(payload.get("conversationId") or "default")
 
     if event == "SessionStart":
-        return run_transactional(conv_id, lambda s: handle_session_start(payload, s))
+        return run_transactional(conv_id, lambda s, conn: handle_session_start(payload, s))
     if event == "PreInvocation":
-        return run_transactional(conv_id, lambda s: handle_pre_invocation(payload, s))
+        return run_transactional(conv_id, lambda s, conn: handle_pre_invocation(payload, s, conn))
     if event == "PreToolUse":
-        return run_transactional(conv_id, lambda s: handle_pre_tool_use(payload, s))
+        return run_transactional(conv_id, lambda s, conn: handle_pre_tool_use(payload, s, conn))
     if event == "PostToolUse":
-        return run_transactional(conv_id, lambda s: handle_post_tool_use(payload, s))
+        return run_transactional(conv_id, lambda s, conn: handle_post_tool_use(payload, s, conn))
     if event == "Stop":
-        return run_transactional(conv_id, lambda s: handle_stop(payload, s))
+        return run_transactional(conv_id, lambda s, conn: handle_stop(payload, s, conn))
     return {}
 
 
@@ -1911,7 +2009,24 @@ def fail_closed_response(
     return {}
 
 
+def evidence_cli(args: list[str]) -> int:
+    try:
+        if len(args) > 1 or (args and (not args[0].strip() or args[0].startswith("-"))):
+            raise ValueError("Usage: check-evidence [FILE_OR_DIRECTORY]")
+        path = evidence_gate.location(os.getcwd(), args[0] if args else "")
+        report = run_transactional(None, lambda conn: evidence_gate.check(conn, path))
+    except Exception as exc:
+        report = {"status": "BLOCKED", "reasons": [str(exc)]}
+    print(json.dumps(report, ensure_ascii=True, allow_nan=False))
+    return 0 if report["status"] == "PASS" else 1
+
+
 def main() -> int:
+    if sys.argv[1:]:
+        if sys.argv[1] == "check-evidence":
+            return evidence_cli(sys.argv[2:])
+        print("Usage: check-evidence [FILE_OR_DIRECTORY]", file=sys.stderr)
+        return 2
     raw_bytes = b""
     event_hint = ""
     continuation_active = False
