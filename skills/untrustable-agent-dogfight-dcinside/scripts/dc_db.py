@@ -1,0 +1,1567 @@
+"""SQLite (WAL) persistence and domain logic for the DCInside Live Gallery Dogfight."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import sqlite3
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def default_db_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "dc-gallery-dogfight"
+
+
+def default_db_path() -> Path:
+    env_path = os.environ.get("DC_DOGFIGHT_DB", "").strip()
+    if env_path:
+        return Path(env_path)
+    return default_db_dir() / "gallery.db"
+
+
+def make_unique_db_path() -> Path:
+    return default_db_dir() / f"run-{secrets.token_hex(4)}.db"
+
+
+KOREAN_ISP_PREFIXES = (
+    "211", "175", "118", "59", "223", "106", "121", "220",
+    "112", "183", "14", "39", "125", "218", "119",
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    gallery_name TEXT NOT NULL,
+    gallery_type TEXT NOT NULL DEFAULT '마이너 갤러리',
+    topic TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    op_agent_id TEXT,
+    op_display_nick TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    end_reason TEXT,
+    gaechu_threshold INTEGER NOT NULL DEFAULT 5,
+    comment_delay_sec INTEGER NOT NULL DEFAULT 6,
+    spawn_cooldown_sec INTEGER NOT NULL DEFAULT 15,
+    target_pool_size INTEGER NOT NULL DEFAULT 6,
+    auto_recruit INTEGER NOT NULL DEFAULT 1,
+    paused INTEGER NOT NULL DEFAULT 0,
+    max_comment_chars INTEGER NOT NULL DEFAULT 220,
+    created_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS visitors (
+    session_id INTEGER NOT NULL,
+    token TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    display_nick TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, token),
+    UNIQUE (session_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    session_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    display_nick TEXT NOT NULL,
+    role TEXT NOT NULL,
+    archetype TEXT NOT NULL DEFAULT '',
+    stance_label TEXT NOT NULL DEFAULT '',
+    secret_prompt TEXT,
+    claimed_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    retire_reason TEXT,
+    bored INTEGER NOT NULL DEFAULT 0,
+    ban_reason TEXT,
+    joined_at TEXT NOT NULL,
+    left_at TEXT,
+    PRIMARY KEY (session_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    parent_id INTEGER,
+    agent_id TEXT NOT NULL,
+    display_nick TEXT NOT NULL,
+    is_op INTEGER NOT NULL DEFAULT 0,
+    is_host INTEGER NOT NULL DEFAULT 0,
+    is_user INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'visible',
+    deleted_by TEXT,
+    delete_reason TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_id) REFERENCES comments(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS votes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    target_type TEXT NOT NULL CHECK (target_type IN ('post', 'comment')),
+    target_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    vote_type TEXT NOT NULL CHECK (vote_type IN ('up', 'down')),
+    created_at TEXT NOT NULL,
+    UNIQUE (session_id, target_type, target_id, agent_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    comment_id INTEGER NOT NULL,
+    reporter_agent_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'dismissed', 'deleted', 'banned')),
+    host_note TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    actor_id TEXT,
+    actor_nick TEXT,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_comments_session ON comments(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_votes_target ON votes(session_id, target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_reports_session ON reports(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_visitors_session ON visitors(session_id, agent_id);
+"""
+
+
+class GalleryError(ValueError):
+    """Domain validation error returned as clean JSON by CLI and HTTP server."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def connect_db(db_path: Path | str | None = None) -> sqlite3.Connection:
+    path = Path(db_path) if db_path is not None else default_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+SESSION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("comment_delay_sec", "INTEGER NOT NULL DEFAULT 6"),
+    ("spawn_cooldown_sec", "INTEGER NOT NULL DEFAULT 15"),
+    ("target_pool_size", "INTEGER NOT NULL DEFAULT 6"),
+    ("auto_recruit", "INTEGER NOT NULL DEFAULT 1"),
+    ("paused", "INTEGER NOT NULL DEFAULT 0"),
+    ("max_comment_chars", "INTEGER NOT NULL DEFAULT 220"),
+)
+
+
+def _migrate_sessions_table(conn: sqlite3.Connection) -> None:
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    for col_name, col_def in SESSION_MIGRATION_COLUMNS:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
+
+
+def _extract_settings(session: sqlite3.Row) -> dict[str, Any]:
+    keys = set(session.keys())
+    return {
+        "comment_delay_sec": int(session["comment_delay_sec"]) if "comment_delay_sec" in keys else 6,
+        "spawn_cooldown_sec": int(session["spawn_cooldown_sec"]) if "spawn_cooldown_sec" in keys else 15,
+        "target_pool_size": int(session["target_pool_size"]) if "target_pool_size" in keys else 6,
+        "auto_recruit": bool(session["auto_recruit"]) if "auto_recruit" in keys else True,
+        "paused": bool(session["paused"]) if "paused" in keys else False,
+        "max_comment_chars": int(session["max_comment_chars"]) if "max_comment_chars" in keys else 220,
+    }
+
+
+def _recommended_wait_sec(last_comment_at: str | None, comment_delay_sec: int) -> int:
+    if comment_delay_sec <= 0 or not last_comment_at:
+        return 0
+    try:
+        last_dt = datetime.strptime(last_comment_at, "%Y-%m-%d %H:%M:%S")
+        now_dt = datetime.now()
+        elapsed = (now_dt - last_dt).total_seconds()
+        return max(0, int(round(comment_delay_sec - elapsed)))
+    except Exception:
+        return 0
+
+
+def init_db(db_path: Path | str | None = None) -> Path:
+    path = Path(db_path) if db_path is not None else default_db_path()
+    conn = connect_db(path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        _migrate_sessions_table(conn)
+    finally:
+        conn.close()
+    return path
+
+
+def _log_event(
+    conn: sqlite3.Connection,
+    session_id: int,
+    event_type: str,
+    summary: str,
+    actor_id: str | None = None,
+    actor_nick: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO events (session_id, event_type, actor_id, actor_nick, summary, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            session_id,
+            event_type,
+            actor_id,
+            actor_nick,
+            summary,
+            json.dumps(payload or {}, ensure_ascii=False),
+            utc_now_iso(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def get_latest_session_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT id FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None:
+        raise GalleryError("생성된 갤러리 세션이 없습니다. 먼저 new-session을 실행하세요.")
+    return int(row["id"])
+
+
+def resolve_session_id(conn: sqlite3.Connection, session_id: int | None) -> int:
+    if session_id is None:
+        return get_latest_session_id(conn)
+    row = conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise GalleryError(f"세션 #{session_id}을(를) 찾을 수 없습니다.")
+    return int(row["id"])
+
+
+def _get_session_row(conn: sqlite3.Connection, session_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise GalleryError(f"세션 #{session_id}을(를) 찾을 수 없습니다.")
+    return row
+
+
+def _get_agent_row(conn: sqlite3.Connection, session_id: int, agent_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM agents WHERE session_id = ? AND agent_id = ?",
+        (session_id, agent_id),
+    ).fetchone()
+    if row is None:
+        raise GalleryError(f"에이전트 '{agent_id}'가 세션 #{session_id}에 등록되어 있지 않습니다.")
+    return row
+
+
+def _require_active_session(conn: sqlite3.Connection, session_id: int) -> sqlite3.Row:
+    session = _get_session_row(conn, session_id)
+    if session["status"] != "active":
+        raise GalleryError(f"세션 #{session_id}은(는) 이미 종료되었습니다 ({session['end_reason'] or 'ended'}).")
+    return session
+
+
+def _require_active_agent(conn: sqlite3.Connection, session_id: int, agent_id: str) -> sqlite3.Row:
+    agent = _get_agent_row(conn, session_id, agent_id)
+    if agent["status"] == "banned":
+        raise GalleryError(f"에이전트 '{agent_id}'는 완장에게 차단되어 활동할 수 없습니다 ({agent['ban_reason'] or 'banned'}).")
+    if agent["status"] == "retired":
+        raise GalleryError(f"에이전트 '{agent_id}'는 이미 퇴역했습니다 ({agent['retire_reason'] or 'retired'}).")
+    return agent
+
+
+def _vote_counts(conn: sqlite3.Connection, session_id: int, target_type: str, target_id: int) -> tuple[int, int]:
+    rows = conn.execute(
+        """
+        SELECT vote_type, COUNT(*) AS cnt
+        FROM votes
+        WHERE session_id = ? AND target_type = ? AND target_id = ?
+        GROUP BY vote_type
+        """,
+        (session_id, target_type, target_id),
+    ).fetchall()
+    up = 0
+    down = 0
+    for r in rows:
+        if r["vote_type"] == "up":
+            up = int(r["cnt"])
+        elif r["vote_type"] == "down":
+            down = int(r["cnt"])
+    return up, down
+
+
+def new_session(
+    conn: sqlite3.Connection,
+    gallery_name: str,
+    topic: str,
+    gallery_type: str = "마이너 갤러리",
+    title: str = "",
+    body: str = "",
+    gaechu_threshold: int = 5,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO sessions (gallery_name, gallery_type, topic, title, body, gaechu_threshold, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (gallery_name.strip(), gallery_type.strip() or "마이너 갤러리", topic.strip(), title.strip(), body.strip(), int(gaechu_threshold), now),
+        )
+        sid = int(cur.lastrowid)
+        _log_event(
+            conn,
+            sid,
+            "session_start",
+            f"[{gallery_name.strip()} {gallery_type.strip() or '마이너 갤러리'}] 새 떡밥 개장: {topic.strip()}",
+            payload={"gallery_name": gallery_name.strip(), "topic": topic.strip()},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "gallery_name": gallery_name.strip(),
+            "gallery_type": gallery_type.strip() or "마이너 갤러리",
+            "topic": topic.strip(),
+            "title": title.strip(),
+            "body": body.strip(),
+            "gaechu_threshold": int(gaechu_threshold),
+            "status": "active",
+            "created_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _allocate_unique_ip_identity(conn: sqlite3.Connection, sid: int) -> tuple[str, str]:
+    existing = {
+        row["agent_id"]
+        for row in conn.execute("SELECT agent_id FROM agents WHERE session_id = ?", (sid,)).fetchall()
+    }
+    has_visitors = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visitors'"
+    ).fetchone()
+    if has_visitors:
+        existing.update(
+            row["agent_id"]
+            for row in conn.execute("SELECT agent_id FROM visitors WHERE session_id = ?", (sid,)).fetchall()
+        )
+    for _ in range(500):
+        first = secrets.choice(KOREAN_ISP_PREFIXES)
+        second = secrets.randbelow(254) + 1
+        agent_id = f"oo-{first}-{second}"
+        if agent_id not in existing:
+            return agent_id, f"ㅇㅇ({first}.{second})"
+    raise GalleryError("사용 가능한 고유 IP 닉네임을 생성하지 못했습니다.")
+
+
+def gen_unique_ip_agent(conn: sqlite3.Connection, session_id: int | None) -> dict[str, str]:
+    sid = resolve_session_id(conn, session_id)
+    agent_id, display_nick = _allocate_unique_ip_identity(conn, sid)
+    return {
+        "session_id": str(sid),
+        "agent_id": agent_id,
+        "display_nick": display_nick,
+    }
+
+
+def get_or_create_visitor_profile(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Return a persistent unique ㅇㅇ(IP) profile for an external web visitor."""
+    sid = resolve_session_id(conn, session_id)
+    clean_tok = (token or "").strip()
+    if len(clean_tok) > 128:
+        clean_tok = ""
+
+    if clean_tok:
+        row = conn.execute(
+            """
+            SELECT v.token, v.agent_id, v.display_nick, a.status, a.ban_reason
+            FROM visitors v
+            LEFT JOIN agents a ON a.session_id = v.session_id AND a.agent_id = v.agent_id
+            WHERE v.session_id = ? AND v.token = ?
+            """,
+            (sid, clean_tok),
+        ).fetchone()
+        if row is not None:
+            return {
+                "session_id": sid,
+                "token": row["token"],
+                "agent_id": row["agent_id"],
+                "display_nick": row["display_nick"],
+                "status": row["status"] or "active",
+                "ban_reason": row["ban_reason"],
+                "is_new": False,
+            }
+
+    session = _get_session_row(conn, sid)
+    if session["status"] != "active":
+        return {
+            "session_id": sid,
+            "token": None,
+            "agent_id": None,
+            "display_nick": "ㅇㅇ(구경꾼)",
+            "status": "ended",
+            "ban_reason": None,
+            "is_new": False,
+        }
+
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        agent_id, display_nick = _allocate_unique_ip_identity(conn, sid)
+        new_token = secrets.token_urlsafe(24)
+        conn.execute(
+            """
+            INSERT INTO visitors (session_id, token, agent_id, display_nick, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (sid, new_token, agent_id, display_nick, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO agents (session_id, agent_id, display_nick, role, archetype, stance_label, secret_prompt, joined_at)
+            VALUES (?, ?, ?, 'visitor', '', '', NULL, ?)
+            """,
+            (sid, agent_id, display_nick, now),
+        )
+        _log_event(
+            conn,
+            sid,
+            "visitor_join",
+            f"{display_nick} (외부 유동 입장)",
+            actor_id=agent_id,
+            actor_nick=display_nick,
+            payload={"role": "visitor"},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "token": new_token,
+            "agent_id": agent_id,
+            "display_nick": display_nick,
+            "status": "active",
+            "ban_reason": None,
+            "is_new": True,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _resolve_user_actor(
+    conn: sqlite3.Connection,
+    sid: int,
+    agent_id: str,
+    display_nick_override: str | None = None,
+) -> str:
+    row = conn.execute(
+        "SELECT display_nick, status, ban_reason FROM agents WHERE session_id = ? AND agent_id = ?",
+        (sid, agent_id),
+    ).fetchone()
+    if row is not None:
+        if row["status"] == "banned":
+            raise GalleryError(
+                f"유동 '{row['display_nick']}'은(는) 완장에게 차단되어 활동할 수 없습니다 ({row['ban_reason'] or 'banned'})."
+            )
+        return str(row["display_nick"])
+    return (display_nick_override or "ㅇㅇ(127.0)").strip() or "ㅇㅇ(127.0)"
+
+
+def register_agent(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    display_nick: str,
+    role: str = "commenter",
+    archetype: str = "",
+    stance_label: str = "",
+    secret_prompt: str = "",
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    if role not in ("op", "commenter", "host", "visitor"):
+        raise GalleryError("role은 op, commenter, host, visitor 중 하나여야 합니다.")
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _require_active_session(conn, sid)
+        conn.execute(
+            """
+            INSERT INTO agents (session_id, agent_id, display_nick, role, archetype, stance_label, secret_prompt, joined_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sid, agent_id.strip(), display_nick.strip(), role, archetype.strip(), stance_label.strip(), secret_prompt, now),
+        )
+        if role == "op":
+            conn.execute(
+                "UPDATE sessions SET op_agent_id = ?, op_display_nick = ? WHERE id = ?",
+                (agent_id.strip(), display_nick.strip(), sid),
+            )
+        label_map = {
+            "host": "주딱(완장) 부임",
+            "op": "글쓴이 입장",
+            "visitor": "외부 유동 입장",
+        }
+        label = label_map.get(role, "새 유동 입장")
+        _log_event(
+            conn,
+            sid,
+            "agent_join",
+            f"{display_nick.strip()} ({label})",
+            actor_id=agent_id.strip(),
+            actor_nick=display_nick.strip(),
+            payload={"role": role},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "agent_id": agent_id.strip(),
+            "display_nick": display_nick.strip(),
+            "role": role,
+            "status": "active",
+            "joined_at": now,
+        }
+    except sqlite3.IntegrityError as exc:
+        conn.execute("ROLLBACK")
+        raise GalleryError(f"에이전트 '{agent_id}'가 이미 세션 #{sid}에 존재합니다.") from exc
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def claim_agent_init(conn: sqlite3.Connection, session_id: int | None, agent_id: str) -> dict[str, Any]:
+    """One-time burn-after-reading fetch of an agent's secret persona prompt."""
+    sid = resolve_session_id(conn, session_id)
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        session = _get_session_row(conn, sid)
+        agent = _get_agent_row(conn, sid, agent_id)
+        already_claimed = agent["claimed_at"] is not None
+        prompt = agent["secret_prompt"]
+        if not already_claimed:
+            conn.execute(
+                "UPDATE agents SET secret_prompt = NULL, claimed_at = ? WHERE session_id = ? AND agent_id = ?",
+                (now, sid, agent_id),
+            )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "agent_id": agent["agent_id"],
+            "display_nick": agent["display_nick"],
+            "role": agent["role"],
+            "status": agent["status"],
+            "already_claimed": already_claimed,
+            "secret_prompt": None if already_claimed else prompt,
+            "session": {
+                "gallery_name": session["gallery_name"],
+                "gallery_type": session["gallery_type"],
+                "topic": session["topic"],
+                "title": session["title"],
+                "body": session["body"],
+                "op_display_nick": session["op_display_nick"],
+                "status": session["status"],
+                "gaechu_threshold": int(session["gaechu_threshold"]),
+            },
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def set_post(conn: sqlite3.Connection, session_id: int | None, agent_id: str, title: str, body: str) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    clean_title = title.strip()
+    clean_body = body.strip()
+    if not clean_title or not clean_body:
+        raise GalleryError("글 제목과 본문은 비워둘 수 없습니다.")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _require_active_session(conn, sid)
+        agent = _require_active_agent(conn, sid, agent_id)
+        conn.execute(
+            "UPDATE sessions SET title = ?, body = ?, op_agent_id = ?, op_display_nick = ? WHERE id = ?",
+            (clean_title, clean_body, agent["agent_id"], agent["display_nick"], sid),
+        )
+        _log_event(
+            conn,
+            sid,
+            "post_created",
+            f"{agent['display_nick']} 글 작성: {clean_title}",
+            actor_id=agent["agent_id"],
+            actor_nick=agent["display_nick"],
+            payload={"title": clean_title},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "op_agent_id": agent["agent_id"],
+            "op_display_nick": agent["display_nick"],
+            "title": clean_title,
+            "body": clean_body,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def add_comment(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    body: str,
+    parent_id: int | None = None,
+    display_nick_override: str | None = None,
+    is_user: bool = False,
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    clean_body = body.strip()
+    if not clean_body:
+        raise GalleryError("댓글 내용은 비워둘 수 없습니다.")
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        session = _require_active_session(conn, sid)
+        if is_user:
+            display_nick = _resolve_user_actor(conn, sid, agent_id, display_nick_override)
+            is_op = 0
+            is_host = 0
+        else:
+            agent = _require_active_agent(conn, sid, agent_id)
+            display_nick = agent["display_nick"]
+            is_op = 1 if (agent["role"] == "op" or session["op_agent_id"] == agent["agent_id"]) else 0
+            is_host = 1 if agent["role"] == "host" else 0
+            if not is_host:
+                settings = _extract_settings(session)
+                max_chars = settings["max_comment_chars"]
+                if len(clean_body) > max_chars:
+                    raise GalleryError(
+                        f"댓글이 너무 깁니다 ({len(clean_body)}자 > 상한 {max_chars}자). "
+                        f"네 성격과 대화 흐름에 맞게 핵심만 1~2줄(또는 1줄 초단문)로 줄여서 다시 달아라."
+                    )
+
+        if parent_id is not None:
+            prow = conn.execute(
+                "SELECT id FROM comments WHERE session_id = ? AND id = ?",
+                (sid, int(parent_id)),
+            ).fetchone()
+            if prow is None:
+                raise GalleryError(f"대댓글 대상 #{parent_id}을(를) 찾을 수 없습니다.")
+
+        cur = conn.execute(
+            """
+            INSERT INTO comments (session_id, parent_id, agent_id, display_nick, is_op, is_host, is_user, body, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sid, int(parent_id) if parent_id is not None else None, agent_id, display_nick, is_op, is_host, 1 if is_user else 0, clean_body, now),
+        )
+        cid = int(cur.lastrowid)
+        snippet = clean_body.replace("\n", " ")[:40]
+        kind = "대댓글" if parent_id is not None else "댓글"
+        _log_event(
+            conn,
+            sid,
+            "comment",
+            f"{display_nick} {kind} #{cid}: {snippet}",
+            actor_id=agent_id,
+            actor_nick=display_nick,
+            payload={"comment_id": cid, "parent_id": parent_id, "is_host": bool(is_host), "is_user": bool(is_user)},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "comment_id": cid,
+            "parent_id": int(parent_id) if parent_id is not None else None,
+            "agent_id": agent_id,
+            "display_nick": display_nick,
+            "is_op": bool(is_op),
+            "is_host": bool(is_host),
+            "is_user": bool(is_user),
+            "body": clean_body,
+            "created_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def cast_vote(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    target_type: str,
+    target_id: int,
+    vote_type: str,
+    is_user: bool = False,
+    display_nick_override: str | None = None,
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    if target_type not in ("post", "comment"):
+        raise GalleryError("target_type은 post 또는 comment여야 합니다.")
+    if vote_type not in ("up", "down"):
+        raise GalleryError("vote_type은 up 또는 down이어야 합니다.")
+
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        session = _require_active_session(conn, sid)
+        if is_user:
+            display_nick = _resolve_user_actor(conn, sid, agent_id, display_nick_override)
+        else:
+            agent = _require_active_agent(conn, sid, agent_id)
+            display_nick = agent["display_nick"]
+
+        resolved_target_id = sid if target_type == "post" else int(target_id)
+        if target_type == "comment":
+            crow = conn.execute(
+                "SELECT id FROM comments WHERE session_id = ? AND id = ?",
+                (sid, resolved_target_id),
+            ).fetchone()
+            if crow is None:
+                raise GalleryError(f"댓글 #{resolved_target_id}을(를) 찾을 수 없습니다.")
+
+        existing = conn.execute(
+            """
+            SELECT vote_type FROM votes
+            WHERE session_id = ? AND target_type = ? AND target_id = ? AND agent_id = ?
+            """,
+            (sid, target_type, resolved_target_id, agent_id),
+        ).fetchone()
+        if existing is not None:
+            up, down = _vote_counts(conn, sid, target_type, resolved_target_id)
+            conn.execute("COMMIT")
+            return {
+                "session_id": sid,
+                "target_type": target_type,
+                "target_id": resolved_target_id,
+                "already_voted": True,
+                "previous_vote": existing["vote_type"],
+                "up": up,
+                "down": down,
+                "is_gaechu": (target_type == "post" and up >= int(session["gaechu_threshold"])),
+            }
+
+        conn.execute(
+            """
+            INSERT INTO votes (session_id, target_type, target_id, agent_id, vote_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sid, target_type, resolved_target_id, agent_id, vote_type, now),
+        )
+        up, down = _vote_counts(conn, sid, target_type, resolved_target_id)
+        label = "개추" if vote_type == "up" else "비추"
+        tgt_label = "원글" if target_type == "post" else f"댓글 #{resolved_target_id}"
+        _log_event(
+            conn,
+            sid,
+            "vote",
+            f"{display_nick} → {tgt_label} {label} ({up}/{down})",
+            actor_id=agent_id,
+            actor_nick=display_nick,
+            payload={"target_type": target_type, "target_id": resolved_target_id, "vote_type": vote_type, "up": up, "down": down},
+        )
+        is_gaechu = target_type == "post" and up >= int(session["gaechu_threshold"])
+        if target_type == "post" and vote_type == "up" and up == int(session["gaechu_threshold"]):
+            _log_event(
+                conn,
+                sid,
+                "gaechu",
+                f"★ 개념글 등극! (개추 {up}개 돌파)",
+                payload={"up": up},
+            )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "target_type": target_type,
+            "target_id": resolved_target_id,
+            "already_voted": False,
+            "vote_type": vote_type,
+            "up": up,
+            "down": down,
+            "is_gaechu": is_gaechu,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def file_report(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    comment_id: int,
+    reason: str,
+    is_user: bool = False,
+    display_nick_override: str | None = None,
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    clean_reason = reason.strip()
+    if not clean_reason:
+        raise GalleryError("신고 사유를 입력해야 합니다.")
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _require_active_session(conn, sid)
+        if is_user:
+            display_nick = _resolve_user_actor(conn, sid, agent_id, display_nick_override)
+        else:
+            agent = _require_active_agent(conn, sid, agent_id)
+            display_nick = agent["display_nick"]
+        crow = conn.execute(
+            "SELECT id, display_nick FROM comments WHERE session_id = ? AND id = ?",
+            (sid, int(comment_id)),
+        ).fetchone()
+        if crow is None:
+            raise GalleryError(f"신고 대상 댓글 #{comment_id}을(를) 찾을 수 없습니다.")
+        cur = conn.execute(
+            """
+            INSERT INTO reports (session_id, comment_id, reporter_agent_id, reason, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (sid, int(comment_id), agent_id, clean_reason, now),
+        )
+        rid = int(cur.lastrowid)
+        _log_event(
+            conn,
+            sid,
+            "report",
+            f"신고 #{rid}: {display_nick} → 댓글 #{comment_id} ({clean_reason[:30]})",
+            actor_id=agent_id,
+            actor_nick=display_nick,
+            payload={"report_id": rid, "comment_id": int(comment_id), "reason": clean_reason},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "report_id": rid,
+            "comment_id": int(comment_id),
+            "reporter_agent_id": agent_id,
+            "reason": clean_reason,
+            "status": "pending",
+            "created_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def mod_action(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    host_id: str,
+    action: str,
+    note: str,
+    report_id: int | None = None,
+    comment_id: int | None = None,
+    target_agent_id: str | None = None,
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    if action not in ("dismiss", "delete", "ban"):
+        raise GalleryError("action은 dismiss, delete, ban 중 하나여야 합니다.")
+    clean_note = note.strip() or action
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        host = _get_agent_row(conn, sid, host_id)
+        if host["role"] != "host":
+            raise GalleryError(f"완장 권한(role=host)이 없는 에이전트입니다: {host_id}")
+
+        resolved_comment_id = int(comment_id) if comment_id is not None else None
+        resolved_target_agent_id = target_agent_id.strip() if target_agent_id else None
+
+        if report_id is not None:
+            rrow = conn.execute(
+                "SELECT * FROM reports WHERE session_id = ? AND id = ?",
+                (sid, int(report_id)),
+            ).fetchone()
+            if rrow is None:
+                raise GalleryError(f"신고 #{report_id}을(를) 찾을 수 없습니다.")
+            if resolved_comment_id is None:
+                resolved_comment_id = int(rrow["comment_id"])
+
+        if resolved_comment_id is not None and resolved_target_agent_id is None:
+            crow = conn.execute(
+                "SELECT agent_id FROM comments WHERE session_id = ? AND id = ?",
+                (sid, resolved_comment_id),
+            ).fetchone()
+            if crow is not None:
+                resolved_target_agent_id = str(crow["agent_id"])
+
+        if action == "dismiss":
+            if report_id is None:
+                raise GalleryError("dismiss에는 --report-id가 필요합니다.")
+            conn.execute(
+                "UPDATE reports SET status = 'dismissed', host_note = ?, resolved_at = ? WHERE session_id = ? AND id = ?",
+                (clean_note, now, sid, int(report_id)),
+            )
+            _log_event(
+                conn,
+                sid,
+                "mod_dismiss",
+                f"완장 기각 (신고 #{report_id}): {clean_note}",
+                actor_id=host["agent_id"],
+                actor_nick=host["display_nick"],
+                payload={"report_id": int(report_id), "note": clean_note},
+            )
+        elif action == "delete":
+            if resolved_comment_id is None:
+                raise GalleryError("delete에는 --comment-id 또는 --report-id가 필요합니다.")
+            conn.execute(
+                """
+                UPDATE comments
+                SET status = 'deleted', deleted_by = ?, delete_reason = ?
+                WHERE session_id = ? AND id = ?
+                """,
+                (host["display_nick"], clean_note, sid, resolved_comment_id),
+            )
+            conn.execute(
+                """
+                UPDATE reports
+                SET status = 'deleted', host_note = ?, resolved_at = ?
+                WHERE session_id = ? AND comment_id = ? AND status = 'pending'
+                """,
+                (clean_note, now, sid, resolved_comment_id),
+            )
+            _log_event(
+                conn,
+                sid,
+                "mod_delete",
+                f"완장 삭제 (댓글 #{resolved_comment_id}): {clean_note}",
+                actor_id=host["agent_id"],
+                actor_nick=host["display_nick"],
+                payload={"comment_id": resolved_comment_id, "report_id": report_id, "note": clean_note},
+            )
+        elif action == "ban":
+            if not resolved_target_agent_id:
+                raise GalleryError("ban에는 --target-agent, --comment-id, 또는 --report-id가 필요합니다.")
+            trow = conn.execute(
+                "SELECT display_nick, role FROM agents WHERE session_id = ? AND agent_id = ?",
+                (sid, resolved_target_agent_id),
+            ).fetchone()
+            if trow is None:
+                raise GalleryError(f"차단 대상 에이전트 '{resolved_target_agent_id}'를 찾을 수 없습니다.")
+            if trow["role"] == "host":
+                raise GalleryError("완장은 자기 자신을 차단할 수 없습니다.")
+            conn.execute(
+                """
+                UPDATE agents
+                SET status = 'banned', ban_reason = ?, left_at = ?
+                WHERE session_id = ? AND agent_id = ?
+                """,
+                (clean_note, now, sid, resolved_target_agent_id),
+            )
+            if resolved_comment_id is not None:
+                conn.execute(
+                    """
+                    UPDATE comments
+                    SET status = 'deleted', deleted_by = ?, delete_reason = ?
+                    WHERE session_id = ? AND id = ?
+                    """,
+                    (host["display_nick"], f"차단: {clean_note}", sid, resolved_comment_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE reports
+                    SET status = 'banned', host_note = ?, resolved_at = ?
+                    WHERE session_id = ? AND comment_id = ? AND status = 'pending'
+                    """,
+                    (clean_note, now, sid, resolved_comment_id),
+                )
+            elif report_id is not None:
+                conn.execute(
+                    "UPDATE reports SET status = 'banned', host_note = ?, resolved_at = ? WHERE session_id = ? AND id = ?",
+                    (clean_note, now, sid, int(report_id)),
+                )
+            _log_event(
+                conn,
+                sid,
+                "mod_ban",
+                f"완장 차단 ({trow['display_nick']}): {clean_note}",
+                actor_id=host["agent_id"],
+                actor_nick=host["display_nick"],
+                payload={"target_agent_id": resolved_target_agent_id, "target_nick": trow["display_nick"], "comment_id": resolved_comment_id, "note": clean_note},
+            )
+
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "action": action,
+            "report_id": int(report_id) if report_id is not None else None,
+            "comment_id": resolved_comment_id,
+            "target_agent_id": resolved_target_agent_id,
+            "note": clean_note,
+            "resolved_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def retire_agent(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    reason: str,
+    bored: bool = False,
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    clean_reason = reason.strip() or ("흥미 식음" if bored else "퇴역")
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        agent = _require_active_agent(conn, sid, agent_id)
+        conn.execute(
+            """
+            UPDATE agents
+            SET status = 'retired', retire_reason = ?, bored = ?, left_at = ?
+            WHERE session_id = ? AND agent_id = ?
+            """,
+            (clean_reason, 1 if bored else 0, now, sid, agent_id),
+        )
+        tag = "떡밥 식음 퇴장" if bored else "자진 퇴역"
+        _log_event(
+            conn,
+            sid,
+            "agent_retire",
+            f"{agent['display_nick']} {tag}: {clean_reason}",
+            actor_id=agent["agent_id"],
+            actor_nick=agent["display_nick"],
+            payload={"bored": bool(bored), "reason": clean_reason},
+        )
+        conn.execute("COMMIT")
+        return {
+            "session_id": sid,
+            "agent_id": agent["agent_id"],
+            "display_nick": agent["display_nick"],
+            "status": "retired",
+            "bored": bool(bored),
+            "reason": clean_reason,
+            "left_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def add_control_event(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    action: str,
+    note: str = "",
+    actor_nick: str = "ㅇㅇ(127.0)",
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    allowed = {"spawn_request", "stop_request", "nudge"}
+    if action not in allowed:
+        raise GalleryError("action은 spawn_request, stop_request, nudge 중 하나여야 합니다.")
+    label_map = {
+        "spawn_request": "유저가 새 유동 난입을 요청함",
+        "stop_request": "유저가 떡밥 종료를 요청함",
+        "nudge": "유저가 떡밥 투척/리젠을 자극함",
+    }
+    clean_note = note.strip()
+    summary = f"{label_map[action]}: {clean_note}" if clean_note else label_map[action]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _get_session_row(conn, sid)
+        eid = _log_event(
+            conn,
+            sid,
+            f"user_{action}",
+            summary,
+            actor_id="user",
+            actor_nick=actor_nick,
+            payload={"action": action, "note": clean_note},
+        )
+        conn.execute("COMMIT")
+        return {"session_id": sid, "event_id": eid, "action": action, "note": clean_note}
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def update_session_settings(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    comment_delay_sec: int | None = None,
+    spawn_cooldown_sec: int | None = None,
+    target_pool_size: int | None = None,
+    auto_recruit: bool | None = None,
+    paused: bool | None = None,
+    max_comment_chars: int | None = None,
+    actor_nick: str = "로컬 관리자",
+) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    updates: list[str] = []
+    params: list[Any] = []
+    changes: list[str] = []
+
+    if comment_delay_sec is not None:
+        val = max(0, min(60, int(comment_delay_sec)))
+        updates.append("comment_delay_sec = ?")
+        params.append(val)
+        changes.append(f"댓글간격 {val}초")
+    if spawn_cooldown_sec is not None:
+        val = max(0, min(120, int(spawn_cooldown_sec)))
+        updates.append("spawn_cooldown_sec = ?")
+        params.append(val)
+        changes.append(f"투입간격 {val}초")
+    if target_pool_size is not None:
+        val = max(2, min(10, int(target_pool_size)))
+        updates.append("target_pool_size = ?")
+        params.append(val)
+        changes.append(f"목표인원 {val}명")
+    if auto_recruit is not None:
+        val = 1 if bool(auto_recruit) else 0
+        updates.append("auto_recruit = ?")
+        params.append(val)
+        changes.append(f"자동충원 {'ON' if val else 'OFF'}")
+    if paused is not None:
+        val = 1 if bool(paused) else 0
+        updates.append("paused = ?")
+        params.append(val)
+        changes.append(f"리젠 {'일시정지' if val else '재개'}")
+    if max_comment_chars is not None:
+        val = max(60, min(400, int(max_comment_chars)))
+        updates.append("max_comment_chars = ?")
+        params.append(val)
+        changes.append(f"글자상한 {val}자")
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _get_session_row(conn, sid)
+        if updates:
+            params.append(sid)
+            conn.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id = ?", params)
+            _log_event(
+                conn,
+                sid,
+                "settings_updated",
+                f"다이얼 조정: {', '.join(changes)}",
+                actor_id="admin",
+                actor_nick=actor_nick,
+                payload={"changes": changes},
+            )
+        session = _get_session_row(conn, sid)
+        settings = _extract_settings(session)
+        conn.execute("COMMIT")
+        return {"session_id": sid, "settings": settings}
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def end_session(conn: sqlite3.Connection, session_id: int | None, reason: str) -> dict[str, Any]:
+    sid = resolve_session_id(conn, session_id)
+    clean_reason = reason.strip() or "떡밥 종료"
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _get_session_row(conn, sid)
+        conn.execute(
+            "UPDATE sessions SET status = 'ended', end_reason = ?, ended_at = ? WHERE id = ?",
+            (clean_reason, now, sid),
+        )
+        _log_event(
+            conn,
+            sid,
+            "session_end",
+            f"글 리젠 종료: {clean_reason}",
+            payload={"reason": clean_reason},
+        )
+        conn.execute("COMMIT")
+        return {"session_id": sid, "status": "ended", "end_reason": clean_reason, "ended_at": now}
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _build_comment_vote_map(conn: sqlite3.Connection, session_id: int) -> dict[int, tuple[int, int]]:
+    rows = conn.execute(
+        """
+        SELECT target_id, vote_type, COUNT(*) AS cnt
+        FROM votes
+        WHERE session_id = ? AND target_type = 'comment'
+        GROUP BY target_id, vote_type
+        """,
+        (session_id,),
+    ).fetchall()
+    result: dict[int, list[int]] = {}
+    for r in rows:
+        tid = int(r["target_id"])
+        bucket = result.setdefault(tid, [0, 0])
+        if r["vote_type"] == "up":
+            bucket[0] = int(r["cnt"])
+        elif r["vote_type"] == "down":
+            bucket[1] = int(r["cnt"])
+    return {k: (v[0], v[1]) for k, v in result.items()}
+
+
+def _build_report_count_map(conn: sqlite3.Connection, session_id: int) -> dict[int, dict[str, int]]:
+    rows = conn.execute(
+        """
+        SELECT comment_id, status, COUNT(*) AS cnt
+        FROM reports
+        WHERE session_id = ?
+        GROUP BY comment_id, status
+        """,
+        (session_id,),
+    ).fetchall()
+    result: dict[int, dict[str, int]] = {}
+    for r in rows:
+        cid = int(r["comment_id"])
+        bucket = result.setdefault(cid, {"pending": 0, "total": 0})
+        cnt = int(r["cnt"])
+        bucket["total"] += cnt
+        if r["status"] == "pending":
+            bucket["pending"] += cnt
+    return result
+
+
+def get_agent_feed(
+    conn: sqlite3.Connection,
+    session_id: int | None,
+    agent_id: str,
+    last_n: int = 15,
+    since_id: int = 0,
+) -> dict[str, Any]:
+    """Blind feed for fighters: NO secret prompts, NO archetypes, NO stance labels."""
+    sid = resolve_session_id(conn, session_id)
+    session = _get_session_row(conn, sid)
+    caller = _get_agent_row(conn, sid, agent_id)
+    post_up, post_down = _vote_counts(conn, sid, "post", sid)
+    vote_map = _build_comment_vote_map(conn, sid)
+
+    if since_id > 0:
+        rows = conn.execute(
+            """
+            SELECT * FROM comments
+            WHERE session_id = ? AND id > ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (sid, int(since_id), max(1, int(last_n))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM comments
+            WHERE session_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (sid, max(1, int(last_n))),
+        ).fetchall()
+
+    comments = []
+    for r in reversed(rows):
+        cid = int(r["id"])
+        up, down = vote_map.get(cid, (0, 0))
+        is_deleted = r["status"] == "deleted"
+        comments.append({
+            "id": cid,
+            "parent_id": int(r["parent_id"]) if r["parent_id"] is not None else None,
+            "agent_id": r["agent_id"],
+            "display_nick": r["display_nick"],
+            "is_op": bool(r["is_op"]),
+            "is_host": bool(r["is_host"]),
+            "is_user": bool(r["is_user"]),
+            "status": r["status"],
+            "body": f"[완장에 의해 삭제된 댓글입니다. 사유: {r['delete_reason'] or '규정 위반'}]" if is_deleted else r["body"],
+            "up": up,
+            "down": down,
+            "created_at": r["created_at"],
+        })
+
+    active_rows = conn.execute(
+        """
+        SELECT agent_id, display_nick, role
+        FROM agents
+        WHERE session_id = ? AND status = 'active' AND role IN ('op', 'commenter', 'host')
+        ORDER BY joined_at ASC
+        """,
+        (sid,),
+    ).fetchall()
+    active_handles = [
+        {"agent_id": r["agent_id"], "display_nick": r["display_nick"], "is_host": r["role"] == "host", "is_op": r["role"] == "op"}
+        for r in active_rows
+    ]
+
+    comment_stats = conn.execute(
+        "SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM comments WHERE session_id = ?",
+        (sid,),
+    ).fetchone()
+    settings = _extract_settings(session)
+    wait_sec = _recommended_wait_sec(comment_stats["last_at"], settings["comment_delay_sec"])
+    return {
+        "session_id": sid,
+        "caller": {"agent_id": caller["agent_id"], "display_nick": caller["display_nick"], "status": caller["status"]},
+        "settings": settings,
+        "recommended_wait_sec": wait_sec,
+        "length_rule": (
+            f"대화 흐름과 네 어체에 맞게 길이를 섞어라(1줄 초단문 10~45자 환영, 보통 40~110자, "
+            f"최대 {settings['max_comment_chars']}자 초과 시 거부). 직전 댓글과 같은 줄 수·종결어미 복붙 금지."
+        ),
+        "post": {
+            "gallery_name": session["gallery_name"],
+            "gallery_type": session["gallery_type"],
+            "topic": session["topic"],
+            "title": session["title"],
+            "body": session["body"],
+            "op_display_nick": session["op_display_nick"],
+            "status": session["status"],
+            "up": post_up,
+            "down": post_down,
+            "is_gaechu": post_up >= int(session["gaechu_threshold"]),
+            "total_comments": int(comment_stats["cnt"]),
+        },
+        "active_handles": active_handles,
+        "comments": comments,
+    }
+
+
+def get_host_status(conn: sqlite3.Connection, session_id: int | None) -> dict[str, Any]:
+    """Operational overview for round-host and coordinator (no secret prompts)."""
+    sid = resolve_session_id(conn, session_id)
+    session = _get_session_row(conn, sid)
+    post_up, post_down = _vote_counts(conn, sid, "post", sid)
+
+    agent_rows = conn.execute(
+        """
+        SELECT agent_id, display_nick, role, status, bored, retire_reason, ban_reason, joined_at, left_at
+        FROM agents
+        WHERE session_id = ?
+        ORDER BY joined_at ASC
+        """,
+        (sid,),
+    ).fetchall()
+    active_agents = []
+    retired_agents = []
+    banned_agents = []
+    bored_retired = 0
+    for r in agent_rows:
+        item = {
+            "agent_id": r["agent_id"],
+            "display_nick": r["display_nick"],
+            "role": r["role"],
+            "status": r["status"],
+            "bored": bool(r["bored"]),
+            "retire_reason": r["retire_reason"],
+            "ban_reason": r["ban_reason"],
+            "joined_at": r["joined_at"],
+            "left_at": r["left_at"],
+        }
+        if r["status"] == "active":
+            active_agents.append(item)
+        elif r["status"] == "retired":
+            retired_agents.append(item)
+            if r["bored"]:
+                bored_retired += 1
+        elif r["status"] == "banned":
+            banned_agents.append(item)
+
+    pending_rows = conn.execute(
+        """
+        SELECT rp.id, rp.comment_id, rp.reporter_agent_id, rp.reason, rp.created_at,
+               c.agent_id AS author_agent_id, c.display_nick AS author_nick, c.body AS comment_body, c.status AS comment_status
+        FROM reports rp
+        JOIN comments c ON c.id = rp.comment_id
+        WHERE rp.session_id = ? AND rp.status = 'pending'
+        ORDER BY rp.id ASC
+        """,
+        (sid,),
+    ).fetchall()
+    pending_reports = [dict(r) for r in pending_rows]
+
+    comment_stats = conn.execute(
+        "SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM comments WHERE session_id = ?",
+        (sid,),
+    ).fetchone()
+
+    control_rows = conn.execute(
+        """
+        SELECT id, event_type, summary, payload_json, created_at
+        FROM events
+        WHERE session_id = ? AND event_type IN ('user_spawn_request', 'user_stop_request', 'user_nudge')
+        ORDER BY id DESC
+        LIMIT 10
+        """,
+        (sid,),
+    ).fetchall()
+    controls = [
+        {"id": int(r["id"]), "event_type": r["event_type"], "summary": r["summary"], "payload": json.loads(r["payload_json"]), "created_at": r["created_at"]}
+        for r in control_rows
+    ]
+
+    non_host_active = sum(1 for a in active_agents if a["role"] in ("op", "commenter"))
+    active_visitors = sum(1 for a in active_agents if a["role"] == "visitor")
+    total_departed = len(retired_agents) + len(banned_agents)
+    return {
+        "session_id": sid,
+        "gallery_name": session["gallery_name"],
+        "topic": session["topic"],
+        "status": session["status"],
+        "end_reason": session["end_reason"],
+        "settings": _extract_settings(session),
+        "post_up": post_up,
+        "post_down": post_down,
+        "total_comments": int(comment_stats["cnt"]),
+        "last_comment_at": comment_stats["last_at"],
+        "active_count": len(active_agents),
+        "non_host_active_count": non_host_active,
+        "active_visitors": active_visitors,
+        "retired_count": len(retired_agents),
+        "bored_retired_count": bored_retired,
+        "banned_count": len(banned_agents),
+        "total_departed": total_departed,
+        "active_agents": active_agents,
+        "retired_agents": retired_agents,
+        "banned_agents": banned_agents,
+        "pending_reports": pending_reports,
+        "recent_user_controls": controls,
+    }
+
+
+def get_public_state(conn: sqlite3.Connection, session_id: int | None) -> dict[str, Any]:
+    """Full anonymous public view for the DCInside web UI (zero secret prompts/stances)."""
+    sid = resolve_session_id(conn, session_id)
+    session = _get_session_row(conn, sid)
+    post_up, post_down = _vote_counts(conn, sid, "post", sid)
+    vote_map = _build_comment_vote_map(conn, sid)
+    report_map = _build_report_count_map(conn, sid)
+
+    c_rows = conn.execute(
+        "SELECT * FROM comments WHERE session_id = ? ORDER BY id ASC",
+        (sid,),
+    ).fetchall()
+    comments = []
+    for r in c_rows:
+        cid = int(r["id"])
+        up, down = vote_map.get(cid, (0, 0))
+        rep = report_map.get(cid, {"pending": 0, "total": 0})
+        comments.append({
+            "id": cid,
+            "parent_id": int(r["parent_id"]) if r["parent_id"] is not None else None,
+            "agent_id": r["agent_id"],
+            "display_nick": r["display_nick"],
+            "is_op": bool(r["is_op"]),
+            "is_host": bool(r["is_host"]),
+            "is_user": bool(r["is_user"]),
+            "status": r["status"],
+            "body": r["body"] if r["status"] == "visible" else "",
+            "deleted_by": r["deleted_by"],
+            "delete_reason": r["delete_reason"],
+            "up": up,
+            "down": down,
+            "pending_reports": rep["pending"],
+            "total_reports": rep["total"],
+            "created_at": r["created_at"],
+        })
+
+    a_rows = conn.execute(
+        """
+        SELECT agent_id, display_nick, role, status, bored, retire_reason, ban_reason, joined_at, left_at
+        FROM agents
+        WHERE session_id = ?
+        ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'retired' THEN 1 ELSE 2 END, joined_at ASC
+        """,
+        (sid,),
+    ).fetchall()
+    roster = [
+        {
+            "agent_id": r["agent_id"],
+            "display_nick": r["display_nick"],
+            "is_host": r["role"] == "host",
+            "is_op": r["role"] == "op",
+            "is_visitor": r["role"] == "visitor",
+            "status": r["status"],
+            "bored": bool(r["bored"]),
+            "reason": r["ban_reason"] if r["status"] == "banned" else r["retire_reason"],
+            "joined_at": r["joined_at"],
+            "left_at": r["left_at"],
+        }
+        for r in a_rows
+    ]
+
+    e_rows = conn.execute(
+        "SELECT id, event_type, actor_nick, summary, created_at FROM events WHERE session_id = ? ORDER BY id DESC LIMIT 50",
+        (sid,),
+    ).fetchall()
+    events = [dict(r) for r in e_rows]
+    latest_event_id = int(events[0]["id"]) if events else 0
+
+    pending_reports_count = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM reports WHERE session_id = ? AND status = 'pending'",
+            (sid,),
+        ).fetchone()["cnt"]
+    )
+    active_fighters = sum(1 for a in roster if a["status"] == "active" and not a["is_host"] and not a["is_visitor"])
+    active_visitors = sum(1 for a in roster if a["status"] == "active" and a["is_visitor"])
+    retired_fighters = sum(1 for a in roster if a["status"] == "retired" and not a["is_visitor"])
+    bored_fighters = sum(1 for a in roster if a["status"] == "retired" and a["bored"] and not a["is_visitor"])
+    banned_fighters = sum(1 for a in roster if a["status"] == "banned")
+
+    return {
+        "latest_event_id": latest_event_id,
+        "settings": _extract_settings(session),
+        "session": {
+            "id": sid,
+            "gallery_name": session["gallery_name"],
+            "gallery_type": session["gallery_type"],
+            "topic": session["topic"],
+            "title": session["title"],
+            "body": session["body"],
+            "op_display_nick": session["op_display_nick"],
+            "status": session["status"],
+            "end_reason": session["end_reason"],
+            "gaechu_threshold": int(session["gaechu_threshold"]),
+            "created_at": session["created_at"],
+            "ended_at": session["ended_at"],
+            "up": post_up,
+            "down": post_down,
+            "is_gaechu": post_up >= int(session["gaechu_threshold"]),
+        },
+        "stats": {
+            "comment_count": len(comments),
+            "active_fighters": active_fighters,
+            "active_visitors": active_visitors,
+            "retired_fighters": retired_fighters,
+            "bored_fighters": bored_fighters,
+            "banned_fighters": banned_fighters,
+            "pending_reports": pending_reports_count,
+        },
+        "roster": roster,
+        "comments": comments,
+        "events": events,
+    }

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DCInside Live 갤러리 난타전</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="dc-topbar">
+    <div class="dc-topbar-inner">
+      <div class="dc-brand">
+        <span class="dc-logo">dc</span>
+        <span id="gallery-title" class="dc-gallery-name">로딩 중...</span>
+        <span id="gallery-type" class="dc-gallery-type">마이너 갤러리</span>
+      </div>
+      <div class="dc-status-bar">
+        <span id="conn-pill" class="pill pill-conn">연결 중...</span>
+        <span id="live-pill" class="pill pill-live">LIVE 리젠 중</span>
+        <span id="my-ip-pill" class="pill pill-myip hidden"></span>
+        <span id="top-active" class="top-meta">활성 유동 0명</span>
+        <button type="button" id="btn-theme" class="top-btn" title="다크/라이트 테마 전환">다크</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="dc-layout">
+    <section class="dc-main">
+      <article class="post-card" id="post-top">
+        <header class="post-header">
+          <div class="post-title-row">
+            <span id="gaechu-badge" class="badge-gaechu hidden">개념글 ★</span>
+            <h1 id="post-title" class="post-title">게시글을 불러오는 중입니다...</h1>
+          </div>
+          <div class="post-meta">
+            <div class="meta-left">
+              <span id="post-author" class="author-nick">ㅇㅇ(0.0)</span>
+              <span class="badge badge-op">글쓴이</span>
+              <span class="meta-sep">|</span>
+              <span id="post-time">-</span>
+            </div>
+            <div class="meta-right">
+              <span>댓글 <strong id="meta-comments">0</strong></span>
+              <span class="meta-sep">|</span>
+              <span>추천 <strong id="meta-up">0</strong></span>
+            </div>
+          </div>
+        </header>
+
+        <div id="post-body" class="post-body"></div>
+
+        <div id="paused-banner" class="paused-banner hidden">리젠 일시정지 상태입니다 (로컬 관리자 다이얼에서 재개 가능)</div>
+        <div id="post-ended-banner" class="ended-banner hidden"></div>
+
+        <div class="post-vote-box">
+          <div class="vote-counter up-counter" id="post-up-count">0</div>
+          <button type="button" id="btn-post-up" class="vote-btn vote-btn-up" title="개추">
+            <span class="vote-icon">★</span>
+            <span>개추</span>
+          </button>
+          <button type="button" id="btn-post-down" class="vote-btn vote-btn-down" title="비추">
+            <span class="vote-icon">▼</span>
+            <span>비추</span>
+          </button>
+          <div class="vote-counter down-counter" id="post-down-count">0</div>
+        </div>
+      </article>
+
+      <section class="comments-card">
+        <div class="comments-header">
+          <div class="comments-header-left">
+            <span>전체 댓글 <strong id="comments-total" class="accent-red">0</strong>개</span>
+            <span id="pending-reports-pill" class="report-pill hidden">대기 신고 0</span>
+          </div>
+          <div class="comments-header-right">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chk-autoscroll" />
+              <span>자동 스크롤</span>
+            </label>
+            <button type="button" id="btn-scroll-top" class="btn-mini">맨 위</button>
+            <button type="button" id="btn-scroll-bottom" class="btn-mini">댓글 쓰기</button>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-chips" id="filter-chips">
+            <button type="button" class="chip active" data-filter="all">전체</button>
+            <button type="button" class="chip" data-filter="op">글쓴이</button>
+            <button type="button" class="chip" data-filter="host">주딱</button>
+            <button type="button" class="chip" data-filter="user">유저</button>
+            <button type="button" class="chip" data-filter="hide_deleted">삭제 숨김</button>
+          </div>
+          <div class="filter-search-wrap">
+            <span id="nick-filter-pill" class="nick-filter-pill hidden">
+              <span id="nick-filter-label"></span>
+              <button type="button" id="btn-clear-nick" class="btn-link">×</button>
+            </span>
+            <input id="comment-search" type="search" placeholder="댓글/닉네임 검색..." aria-label="댓글 검색" />
+          </div>
+        </div>
+
+        <div id="comments-list" class="comments-list">
+          <div id="comments-empty" class="empty-state">아직 댓글이 없습니다. 곧 유동들이 몰려옵니다.</div>
+        </div>
+
+        <form id="user-comment-form" class="comment-form sticky-composer">
+          <div class="form-row">
+            <input id="user-nick" type="text" maxlength="24" value="ㅇㅇ(127.0)" placeholder="닉네임" aria-label="닉네임" />
+            <span id="char-counter" class="char-counter">0자</span>
+            <div id="reply-indicator" class="reply-indicator hidden">
+              <span id="reply-target-text"></span>
+              <button type="button" id="btn-cancel-reply" class="btn-link">취소</button>
+            </div>
+          </div>
+          <div class="form-body-row">
+            <textarea id="user-comment-body" rows="2" placeholder="직접 떡밥에 참전해 댓글을 달아보세요. (Ctrl+Enter 등록)"></textarea>
+            <button type="submit" class="btn-submit">등록</button>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <aside class="dc-sidebar">
+      <div id="admin-card" class="side-card admin-card hidden">
+        <h2 class="side-title">
+          <span>관리자 · 속도 다이얼</span>
+          <span class="lock-badge">🔒 로컬호스트 전용</span>
+        </h2>
+
+        <div class="url-block">
+          <div class="url-row">
+            <span class="url-label">로컬</span>
+            <code id="url-local" class="url-code">-</code>
+            <button type="button" id="btn-copy-local" class="btn-copy">복사</button>
+          </div>
+          <div class="url-row">
+            <span class="url-label">개방</span>
+            <code id="url-bind" class="url-code">http://0.0.0.0:8765</code>
+            <button type="button" id="btn-copy-bind" class="btn-copy">복사</button>
+          </div>
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <label for="dial-comment-delay">댓글 리젠 간격</label>
+            <strong id="val-comment-delay">6초</strong>
+          </div>
+          <input id="dial-comment-delay" type="range" min="0" max="30" step="1" value="6" />
+          <div class="preset-row">
+            <button type="button" class="btn-preset" data-delay="0">폭주(0초)</button>
+            <button type="button" class="btn-preset" data-delay="6">보통(6초)</button>
+            <button type="button" class="btn-preset" data-delay="15">느긋(15초)</button>
+          </div>
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <label for="dial-spawn-cooldown">신규 유동 투입 간격</label>
+            <strong id="val-spawn-cooldown">15초</strong>
+          </div>
+          <input id="dial-spawn-cooldown" type="range" min="0" max="60" step="1" value="15" />
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <label for="dial-target-pool">목표 활성 인원</label>
+            <strong id="val-target-pool">6명</strong>
+          </div>
+          <input id="dial-target-pool" type="range" min="2" max="8" step="1" value="6" />
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <label for="dial-max-chars">AI 댓글 글자 상한</label>
+            <strong id="val-max-chars">220자</strong>
+          </div>
+          <input id="dial-max-chars" type="range" min="80" max="300" step="10" value="220" />
+          <div class="preset-row">
+            <button type="button" class="btn-preset" data-chars="100">초단문(100)</button>
+            <button type="button" class="btn-preset" data-chars="220">디씨(220)</button>
+            <button type="button" class="btn-preset" data-chars="300">장문허용(300)</button>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <label class="toggle-inline">
+            <input type="checkbox" id="chk-auto-recruit" checked />
+            <span>자동 충원</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="chk-paused" />
+            <span>리젠 일시정지</span>
+          </label>
+        </div>
+
+        <div class="control-row">
+          <button type="button" id="btn-spawn-request" class="btn-side">새 유동 투입 요청</button>
+          <button type="button" id="btn-stop-request" class="btn-side btn-side-danger">떡밥 종료 요청</button>
+        </div>
+        <div class="shutdown-row">
+          <button type="button" id="btn-server-shutdown" class="btn-side btn-side-shutdown">서버 완전 종료</button>
+        </div>
+      </div>
+
+      <div class="side-card">
+        <h2 class="side-title">갤러리 현황</h2>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-num" id="stat-active">0</div>
+            <div class="stat-label">활성 유동</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num" id="stat-retired">0</div>
+            <div class="stat-label">퇴역</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num stat-danger" id="stat-banned">0</div>
+            <div class="stat-label">완장 차단</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num stat-warn" id="stat-reports">0</div>
+            <div class="stat-label">대기 신고</div>
+          </div>
+        </div>
+        <div class="heat-wrap">
+          <div class="heat-label-row">
+            <span>떡밥 온도</span>
+            <span id="heat-text">활활 타는 중</span>
+          </div>
+          <div class="heat-bar"><div id="heat-fill" class="heat-fill" style="width: 100%"></div></div>
+        </div>
+        <div id="pacing-summary" class="pacing-summary">댓글 간격 6초 · 상한 220자</div>
+      </div>
+
+      <div class="side-card">
+        <h2 class="side-title">참여 유동 명단 <span class="side-sub">(클릭 시 필터)</span></h2>
+        <ul id="roster-list" class="roster-list"></ul>
+      </div>
+
+      <div class="side-card">
+        <h2 class="side-title">실시간 갤 로그 · 완장 기록</h2>
+        <ul id="event-list" class="event-list"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <button type="button" id="jump-new-btn" class="jump-new-btn hidden">새 댓글 0개 ↓</button>
+  <div id="toast" class="floating-toast hidden"></div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <h3 id="modal-title" class="modal-title">확인</h3>
+      <p id="modal-desc" class="modal-desc"></p>
+      <input id="modal-input" class="modal-input hidden" type="text" maxlength="200" />
+      <div class="modal-actions">
+        <button type="button" id="modal-cancel" class="btn-mini">취소</button>
+        <button type="button" id="modal-confirm" class="btn-submit btn-modal-ok">확인</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
