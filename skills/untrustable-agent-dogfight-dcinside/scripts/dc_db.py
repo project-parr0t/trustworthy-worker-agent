@@ -32,6 +32,10 @@ KOREAN_ISP_PREFIXES = (
     "112", "183", "14", "39", "125", "218", "119",
 )
 
+OVERCROWDED_ROOT_THRESHOLD = 8
+MAX_POOL_SIZE = 64
+MAX_CONCURRENT_ACTIVE_CAP = 64
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,6 +55,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     auto_recruit INTEGER NOT NULL DEFAULT 1,
     paused INTEGER NOT NULL DEFAULT 0,
     max_comment_chars INTEGER NOT NULL DEFAULT 220,
+    max_concurrent_active INTEGER NOT NULL DEFAULT 6,
+    limit_concurrent_only INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     ended_at TEXT
 );
@@ -175,6 +181,8 @@ SESSION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("auto_recruit", "INTEGER NOT NULL DEFAULT 1"),
     ("paused", "INTEGER NOT NULL DEFAULT 0"),
     ("max_comment_chars", "INTEGER NOT NULL DEFAULT 220"),
+    ("max_concurrent_active", "INTEGER NOT NULL DEFAULT 6"),
+    ("limit_concurrent_only", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -194,6 +202,8 @@ def _extract_settings(session: sqlite3.Row) -> dict[str, Any]:
         "auto_recruit": bool(session["auto_recruit"]) if "auto_recruit" in keys else True,
         "paused": bool(session["paused"]) if "paused" in keys else False,
         "max_comment_chars": int(session["max_comment_chars"]) if "max_comment_chars" in keys else 220,
+        "max_concurrent_active": int(session["max_concurrent_active"]) if "max_concurrent_active" in keys else 6,
+        "limit_concurrent_only": bool(session["limit_concurrent_only"]) if "limit_concurrent_only" in keys else False,
     }
 
 
@@ -670,24 +680,50 @@ def add_comment(
                         f"네 성격과 대화 흐름에 맞게 핵심만 1~2줄(또는 1줄 초단문)로 줄여서 다시 달아라."
                     )
 
-        if parent_id is not None:
+        stored_parent_id: int | None = None
+        requested_parent_id: int | None = int(parent_id) if parent_id is not None else None
+        if requested_parent_id is not None:
             prow = conn.execute(
-                "SELECT id FROM comments WHERE session_id = ? AND id = ?",
-                (sid, int(parent_id)),
+                "SELECT id, parent_id FROM comments WHERE session_id = ? AND id = ?",
+                (sid, requested_parent_id),
             ).fetchone()
             if prow is None:
-                raise GalleryError(f"대댓글 대상 #{parent_id}을(를) 찾을 수 없습니다.")
+                raise GalleryError(f"대댓글 대상 #{requested_parent_id}을(를) 찾을 수 없습니다.")
+            cur_id = int(prow["id"])
+            cur_parent = int(prow["parent_id"]) if prow["parent_id"] is not None else None
+            visited = {cur_id}
+            hops = 0
+            while cur_parent is not None and hops < 64 and cur_parent not in visited:
+                anc = conn.execute(
+                    "SELECT id, parent_id FROM comments WHERE session_id = ? AND id = ?",
+                    (sid, cur_parent),
+                ).fetchone()
+                if anc is None:
+                    break
+                cur_id = int(anc["id"])
+                visited.add(cur_id)
+                cur_parent = int(anc["parent_id"]) if anc["parent_id"] is not None else None
+                hops += 1
+            stored_parent_id = cur_id
 
         cur = conn.execute(
             """
             INSERT INTO comments (session_id, parent_id, agent_id, display_nick, is_op, is_host, is_user, body, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (sid, int(parent_id) if parent_id is not None else None, agent_id, display_nick, is_op, is_host, 1 if is_user else 0, clean_body, now),
+            (sid, stored_parent_id, agent_id, display_nick, is_op, is_host, 1 if is_user else 0, clean_body, now),
         )
         cid = int(cur.lastrowid)
         snippet = clean_body.replace("\n", " ")[:40]
-        kind = "대댓글" if parent_id is not None else "댓글"
+        kind = "대댓글" if stored_parent_id is not None else "댓글"
+        payload: dict[str, Any] = {
+            "comment_id": cid,
+            "parent_id": stored_parent_id,
+            "is_host": bool(is_host),
+            "is_user": bool(is_user),
+        }
+        if requested_parent_id is not None and stored_parent_id != requested_parent_id:
+            payload["requested_parent_id"] = requested_parent_id
         _log_event(
             conn,
             sid,
@@ -695,13 +731,13 @@ def add_comment(
             f"{display_nick} {kind} #{cid}: {snippet}",
             actor_id=agent_id,
             actor_nick=display_nick,
-            payload={"comment_id": cid, "parent_id": parent_id, "is_host": bool(is_host), "is_user": bool(is_user)},
+            payload=payload,
         )
         conn.execute("COMMIT")
-        return {
+        result: dict[str, Any] = {
             "session_id": sid,
             "comment_id": cid,
-            "parent_id": int(parent_id) if parent_id is not None else None,
+            "parent_id": stored_parent_id,
             "agent_id": agent_id,
             "display_nick": display_nick,
             "is_op": bool(is_op),
@@ -710,6 +746,9 @@ def add_comment(
             "body": clean_body,
             "created_at": now,
         }
+        if requested_parent_id is not None and stored_parent_id != requested_parent_id:
+            result["requested_parent_id"] = requested_parent_id
+        return result
     except Exception:
         conn.execute("ROLLBACK")
         raise
@@ -1119,6 +1158,8 @@ def update_session_settings(
     auto_recruit: bool | None = None,
     paused: bool | None = None,
     max_comment_chars: int | None = None,
+    max_concurrent_active: int | None = None,
+    limit_concurrent_only: bool | None = None,
     actor_nick: str = "로컬 관리자",
 ) -> dict[str, Any]:
     sid = resolve_session_id(conn, session_id)
@@ -1137,7 +1178,7 @@ def update_session_settings(
         params.append(val)
         changes.append(f"투입간격 {val}초")
     if target_pool_size is not None:
-        val = max(2, min(10, int(target_pool_size)))
+        val = max(2, min(MAX_POOL_SIZE, int(target_pool_size)))
         updates.append("target_pool_size = ?")
         params.append(val)
         changes.append(f"목표인원 {val}명")
@@ -1156,6 +1197,16 @@ def update_session_settings(
         updates.append("max_comment_chars = ?")
         params.append(val)
         changes.append(f"글자상한 {val}자")
+    if max_concurrent_active is not None:
+        val = max(1, min(MAX_CONCURRENT_ACTIVE_CAP, int(max_concurrent_active)))
+        updates.append("max_concurrent_active = ?")
+        params.append(val)
+        changes.append(f"동시활성 {val}명")
+    if limit_concurrent_only is not None:
+        val = 1 if bool(limit_concurrent_only) else 0
+        updates.append("limit_concurrent_only = ?")
+        params.append(val)
+        changes.append(f"동시활성만제약 {'ON' if val else 'OFF'}")
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1248,6 +1299,173 @@ def _build_report_count_map(conn: sqlite3.Connection, session_id: int) -> dict[i
     return result
 
 
+def _resolve_root_comment_id(parent_map: dict[int, int | None], cid: int) -> int:
+    cur = cid
+    visited = {cur}
+    hops = 0
+    while hops < 64:
+        pid = parent_map.get(cur)
+        if pid is None or pid not in parent_map or pid in visited:
+            return cur
+        cur = pid
+        visited.add(cur)
+        hops += 1
+    return cur
+
+
+def _compute_thread_overview(
+    conn: sqlite3.Connection,
+    sid: int,
+    vote_map: dict[int, tuple[int, int]],
+) -> dict[str, Any]:
+    all_rows = conn.execute(
+        """
+        SELECT id, parent_id, agent_id, display_nick, is_op, is_host, is_user, status, body, created_at
+        FROM comments
+        WHERE session_id = ?
+        ORDER BY id ASC
+        """,
+        (sid,),
+    ).fetchall()
+
+    parent_map: dict[int, int | None] = {}
+    row_by_id: dict[int, sqlite3.Row] = {}
+    for r in all_rows:
+        cid = int(r["id"])
+        parent_map[cid] = int(r["parent_id"]) if r["parent_id"] is not None else None
+        row_by_id[cid] = r
+
+    root_of: dict[int, int] = {
+        cid: _resolve_root_comment_id(parent_map, cid)
+        for cid in parent_map
+    }
+
+    reply_counts: dict[int, int] = {}
+    last_activity: dict[int, str] = {}
+    for r in all_rows:
+        cid = int(r["id"])
+        rid = root_of[cid]
+        if rid not in reply_counts:
+            reply_counts[rid] = 0
+        if rid not in last_activity or str(r["created_at"]) > last_activity[rid]:
+            last_activity[rid] = str(r["created_at"])
+        if cid != rid and r["status"] == "visible":
+            reply_counts[rid] += 1
+
+    root_rows = [
+        r for r in reversed(all_rows)
+        if r["parent_id"] is None and r["status"] == "visible"
+    ]
+    top_level_count = len(root_rows)
+
+    root_threads: list[dict[str, Any]] = []
+    for r in root_rows[:12]:
+        rid = int(r["id"])
+        rc = reply_counts.get(rid, 0)
+        up, down = vote_map.get(rid, (0, 0))
+        snippet = str(r["body"]).replace("\r", " ").replace("\n", " ").strip()[:120]
+        root_threads.append({
+            "id": rid,
+            "display_nick": r["display_nick"],
+            "is_op": bool(r["is_op"]),
+            "is_user": bool(r["is_user"]),
+            "is_host": bool(r["is_host"]),
+            "body": snippet,
+            "up": up,
+            "down": down,
+            "reply_count": rc,
+            "last_activity_at": last_activity.get(rid, str(r["created_at"])),
+            "overcrowded": rc >= OVERCROWDED_ROOT_THRESHOLD,
+        })
+
+    overcrowded_roots = sorted(
+        rid
+        for rid, r in row_by_id.items()
+        if r["parent_id"] is None and reply_counts.get(rid, 0) >= OVERCROWDED_ROOT_THRESHOLD
+    )
+
+    unanswered_user_comments: list[dict[str, Any]] = []
+    for r in reversed(all_rows):
+        if len(unanswered_user_comments) >= 5:
+            break
+        if r["status"] != "visible" or not r["is_user"]:
+            continue
+        cid = int(r["id"])
+        rid = root_of[cid]
+        has_reply = any(
+            int(other["id"]) > cid
+            and other["status"] == "visible"
+            and not other["is_user"]
+            and not other["is_host"]
+            and (
+                (int(other["parent_id"]) if other["parent_id"] is not None else None) == cid
+                or root_of[int(other["id"])] == rid
+            )
+            for other in all_rows
+        )
+        if not has_reply:
+            snippet = str(r["body"]).replace("\r", " ").replace("\n", " ").strip()[:120]
+            unanswered_user_comments.append({
+                "id": cid,
+                "root_id": rid,
+                "parent_id": int(r["parent_id"]) if r["parent_id"] is not None else None,
+                "display_nick": r["display_nick"],
+                "body": snippet,
+                "created_at": r["created_at"],
+            })
+
+    fresh_targets: list[dict[str, Any]] = []
+    seen_fresh: set[int] = set()
+    for uc in unanswered_user_comments:
+        cid = int(uc["id"])
+        if cid in seen_fresh:
+            continue
+        seen_fresh.add(cid)
+        fresh_targets.append({
+            "id": cid,
+            "root_id": uc["root_id"],
+            "display_nick": uc["display_nick"],
+            "is_user": True,
+            "body": uc["body"],
+            "reply_count": reply_counts.get(uc["root_id"], 0),
+            "reason": "미응답 유저 댓글",
+        })
+        if len(fresh_targets) >= 5:
+            break
+
+    if len(fresh_targets) < 5:
+        for r in root_rows:
+            if r["is_host"]:
+                continue
+            rid = int(r["id"])
+            if rid in seen_fresh:
+                continue
+            rc = reply_counts.get(rid, 0)
+            if rc <= 2:
+                seen_fresh.add(rid)
+                snippet = str(r["body"]).replace("\r", " ").replace("\n", " ").strip()[:120]
+                fresh_targets.append({
+                    "id": rid,
+                    "root_id": rid,
+                    "display_nick": r["display_nick"],
+                    "is_user": bool(r["is_user"]),
+                    "body": snippet,
+                    "reply_count": rc,
+                    "reason": f"대댓글 {rc}개",
+                })
+                if len(fresh_targets) >= 5:
+                    break
+
+    return {
+        "root_of": root_of,
+        "top_level_count": top_level_count,
+        "root_threads": root_threads,
+        "fresh_targets": fresh_targets,
+        "overcrowded_roots": overcrowded_roots,
+        "unanswered_user_comments": unanswered_user_comments,
+    }
+
+
 def get_agent_feed(
     conn: sqlite3.Connection,
     session_id: int | None,
@@ -1261,6 +1479,14 @@ def get_agent_feed(
     caller = _get_agent_row(conn, sid, agent_id)
     post_up, post_down = _vote_counts(conn, sid, "post", sid)
     vote_map = _build_comment_vote_map(conn, sid)
+    overview = _compute_thread_overview(conn, sid, vote_map)
+
+    caller_comment_count = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM comments WHERE session_id = ? AND agent_id = ? AND status = 'visible'",
+            (sid, agent_id),
+        ).fetchone()["cnt"]
+    )
 
     if since_id > 0:
         rows = conn.execute(
@@ -1291,6 +1517,7 @@ def get_agent_feed(
         comments.append({
             "id": cid,
             "parent_id": int(r["parent_id"]) if r["parent_id"] is not None else None,
+            "root_id": overview["root_of"].get(cid, cid),
             "agent_id": r["agent_id"],
             "display_nick": r["display_nick"],
             "is_op": bool(r["is_op"]),
@@ -1321,17 +1548,61 @@ def get_agent_feed(
         "SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM comments WHERE session_id = ?",
         (sid,),
     ).fetchone()
+    total_comments = int(comment_stats["cnt"])
+    top_level_count = int(overview["top_level_count"])
+    top_level_ratio = round(top_level_count / total_comments, 2) if total_comments > 0 else 1.0
+
     settings = _extract_settings(session)
     wait_sec = _recommended_wait_sec(comment_stats["last_at"], settings["comment_delay_sec"])
+    if caller_comment_count == 0:
+        thread_spread_hint = (
+            "너는 방금 들어온 신규 유동이다. 기존 과밀 타래 대댓글로 바로 붙지 말고, "
+            "가급적 --reply-to 없이 본문이나 전체 흐름에 대한 새 독립 원댓글을 먼저 박고 시작해라 "
+            "(끌리는 fresh_targets가 있으면 거기에 답글도 OK)."
+        )
+    elif overview["overcrowded_roots"] or (total_comments >= 10 and top_level_ratio < 0.25):
+        parts: list[str] = []
+        if overview["overcrowded_roots"]:
+            ids_str = ", ".join(f"#{rid}" for rid in overview["overcrowded_roots"])
+            parts.append(f"과밀 타래(대댓글 {OVERCROWDED_ROOT_THRESHOLD}개 이상): {ids_str}")
+        if total_comments >= 10 and top_level_ratio < 0.25:
+            parts.append(f"독립 원댓글 비중 낮음({top_level_count}/{total_comments}, {int(top_level_ratio * 100)}%)")
+        prefix = " / ".join(parts)
+        thread_spread_hint = (
+            f"{prefix}. 한 타래에만 매달리지 말고 "
+            "① --reply-to 없이 새 독립 원댓글로 본문/새 각도 던지기 "
+            "② fresh_targets의 덜 다뤄진 원댓글·유저 댓글에 답글 달기 "
+            "③ 진행 중 설전 받아치기를 자연스럽게 섞어라."
+        )
+    else:
+        thread_spread_hint = (
+            "매번 --reply-to만 쓰지 말고 독립 원댓글(--reply-to 생략)과 "
+            "fresh_targets의 다른 원댓글·유저 댓글 반응을 자연스럽게 섞어라."
+        )
+
     return {
         "session_id": sid,
-        "caller": {"agent_id": caller["agent_id"], "display_nick": caller["display_nick"], "status": caller["status"]},
+        "caller": {
+            "agent_id": caller["agent_id"],
+            "display_nick": caller["display_nick"],
+            "status": caller["status"],
+            "comment_count": caller_comment_count,
+        },
         "settings": settings,
         "recommended_wait_sec": wait_sec,
         "length_rule": (
             f"대화 흐름과 네 어체에 맞게 길이를 섞어라(1줄 초단문 10~45자 환영, 보통 40~110자, "
             f"최대 {settings['max_comment_chars']}자 초과 시 거부). 직전 댓글과 같은 줄 수·종결어미 복붙 금지."
         ),
+        "concurrency_rule": (
+            f"동시 활성 세션 상한 {settings['max_concurrent_active']}명"
+            f"({'동시 활성만 제약 ON' if settings['limit_concurrent_only'] else '목표 풀 ' + str(settings['target_pool_size']) + '명'}). "
+            "스웜 보드 핑은 반드시 1명만 깨우고 @all 금지."
+        ),
+        "thread_spread_hint": thread_spread_hint,
+        "overcrowded_roots": overview["overcrowded_roots"],
+        "root_threads": overview["root_threads"],
+        "fresh_targets": overview["fresh_targets"],
         "post": {
             "gallery_name": session["gallery_name"],
             "gallery_type": session["gallery_type"],
@@ -1343,7 +1614,9 @@ def get_agent_feed(
             "up": post_up,
             "down": post_down,
             "is_gaechu": post_up >= int(session["gaechu_threshold"]),
-            "total_comments": int(comment_stats["cnt"]),
+            "total_comments": total_comments,
+            "top_level_count": top_level_count,
+            "top_level_ratio": top_level_ratio,
         },
         "active_handles": active_handles,
         "comments": comments,
@@ -1355,6 +1628,8 @@ def get_host_status(conn: sqlite3.Connection, session_id: int | None) -> dict[st
     sid = resolve_session_id(conn, session_id)
     session = _get_session_row(conn, sid)
     post_up, post_down = _vote_counts(conn, sid, "post", sid)
+    vote_map = _build_comment_vote_map(conn, sid)
+    overview = _compute_thread_overview(conn, sid, vote_map)
 
     agent_rows = conn.execute(
         """
@@ -1448,6 +1723,9 @@ def get_host_status(conn: sqlite3.Connection, session_id: int | None) -> dict[st
         "retired_agents": retired_agents,
         "banned_agents": banned_agents,
         "pending_reports": pending_reports,
+        "top_level_count": overview["top_level_count"],
+        "overcrowded_roots": overview["overcrowded_roots"],
+        "unanswered_user_comments": overview["unanswered_user_comments"],
         "recent_user_controls": controls,
     }
 
@@ -1457,6 +1735,8 @@ def get_public_state(conn: sqlite3.Connection, session_id: int | None) -> dict[s
     sid = resolve_session_id(conn, session_id)
     session = _get_session_row(conn, sid)
     post_up, post_down = _vote_counts(conn, sid, "post", sid)
+    vote_map = _build_comment_vote_map(conn, sid)
+    overview = _compute_thread_overview(conn, sid, vote_map)
     vote_map = _build_comment_vote_map(conn, sid)
     report_map = _build_report_count_map(conn, sid)
 

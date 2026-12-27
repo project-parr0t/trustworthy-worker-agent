@@ -416,7 +416,11 @@
       }
       if (typeof s.target_pool_size === "number") {
         el("dial-target-pool").value = String(s.target_pool_size);
-        el("val-target-pool").textContent = `${s.target_pool_size}명`;
+        el("val-target-pool").textContent = s.limit_concurrent_only ? `${s.target_pool_size}명 (제약 해제)` : `${s.target_pool_size}명`;
+      }
+      if (typeof s.max_concurrent_active === "number") {
+        el("dial-max-concurrent").value = String(s.max_concurrent_active);
+        el("val-max-concurrent").textContent = `${s.max_concurrent_active}명`;
       }
       if (typeof s.max_comment_chars === "number") {
         el("dial-max-chars").value = String(s.max_comment_chars);
@@ -424,6 +428,7 @@
       }
       el("chk-auto-recruit").checked = Boolean(s.auto_recruit);
       el("chk-paused").checked = Boolean(s.paused);
+      el("chk-limit-concurrent-only").checked = Boolean(s.limit_concurrent_only);
     }
   }
 
@@ -526,7 +531,7 @@
     el("heat-fill").style.width = `${heat}%`;
     el("heat-text").textContent = heatText;
 
-    el("pacing-summary").textContent = `댓글 간격 ${cfg.comment_delay_sec ?? 6}초 · 글자 상한 ${cfg.max_comment_chars ?? 220}자 · 목표 ${cfg.target_pool_size ?? 6}명`;
+    el("pacing-summary").textContent = `댓글 간격 ${cfg.comment_delay_sec ?? 6}초 · 상한 ${cfg.max_comment_chars ?? 220}자 · ${cfg.limit_concurrent_only ? "동시활성만 제약" : `목표 ${cfg.target_pool_size ?? 6}명`} · 동시 ${cfg.max_concurrent_active ?? 6}명`;
 
     const rosterEl = el("roster-list");
     rosterEl.innerHTML = "";
@@ -717,9 +722,15 @@
   el("dial-spawn-cooldown").addEventListener("change", (e) => saveAdminSettings({ spawn_cooldown_sec: Number(e.target.value) }));
 
   el("dial-target-pool").addEventListener("input", (e) => {
-    el("val-target-pool").textContent = `${e.target.value}명`;
+    const only = el("chk-limit-concurrent-only").checked;
+    el("val-target-pool").textContent = only ? `${e.target.value}명 (제약 해제)` : `${e.target.value}명`;
   });
   el("dial-target-pool").addEventListener("change", (e) => saveAdminSettings({ target_pool_size: Number(e.target.value) }));
+
+  el("dial-max-concurrent").addEventListener("input", (e) => {
+    el("val-max-concurrent").textContent = `${e.target.value}명`;
+  });
+  el("dial-max-concurrent").addEventListener("change", (e) => saveAdminSettings({ max_concurrent_active: Number(e.target.value) }));
 
   el("dial-max-chars").addEventListener("input", (e) => {
     el("val-max-chars").textContent = `${e.target.value}자`;
@@ -738,12 +749,28 @@
         el("dial-max-chars").value = String(v);
         el("val-max-chars").textContent = `${v}자`;
         saveAdminSettings({ max_comment_chars: v });
+      } else if (btn.dataset.pool !== undefined) {
+        const v = Number(btn.dataset.pool);
+        el("dial-target-pool").value = String(v);
+        const only = el("chk-limit-concurrent-only").checked;
+        el("val-target-pool").textContent = only ? `${v}명 (제약 해제)` : `${v}명`;
+        saveAdminSettings({ target_pool_size: v });
+      } else if (btn.dataset.concurrent !== undefined) {
+        const v = Number(btn.dataset.concurrent);
+        el("dial-max-concurrent").value = String(v);
+        el("val-max-concurrent").textContent = `${v}명`;
+        saveAdminSettings({ max_concurrent_active: v });
       }
     });
   }
 
   el("chk-auto-recruit").addEventListener("change", (e) => saveAdminSettings({ auto_recruit: e.target.checked }));
   el("chk-paused").addEventListener("change", (e) => saveAdminSettings({ paused: e.target.checked }));
+  el("chk-limit-concurrent-only").addEventListener("change", (e) => {
+    const poolVal = el("dial-target-pool").value;
+    el("val-target-pool").textContent = e.target.checked ? `${poolVal}명 (제약 해제)` : `${poolVal}명`;
+    saveAdminSettings({ limit_concurrent_only: e.target.checked });
+  });
 
   el("btn-spawn-request").addEventListener("click", async () => {
     const note = await openModal({

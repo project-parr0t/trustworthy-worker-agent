@@ -431,6 +431,8 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                     auto_recruit=data.get("auto_recruit"),
                     paused=data.get("paused"),
                     max_comment_chars=data.get("max_comment_chars"),
+                    max_concurrent_active=data.get("max_concurrent_active"),
+                    limit_concurrent_only=data.get("limit_concurrent_only"),
                     actor_nick="로컬 관리자",
                 )
             else:

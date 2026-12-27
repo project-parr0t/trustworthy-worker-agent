@@ -166,7 +166,27 @@
             <label for="dial-target-pool">목표 활성 인원</label>
             <strong id="val-target-pool">6명</strong>
           </div>
-          <input id="dial-target-pool" type="range" min="2" max="8" step="1" value="6" />
+          <input id="dial-target-pool" type="range" min="2" max="64" step="1" value="6" />
+          <div class="preset-row">
+            <button type="button" class="btn-preset" data-pool="6">6명</button>
+            <button type="button" class="btn-preset" data-pool="16">16명</button>
+            <button type="button" class="btn-preset" data-pool="32">32명</button>
+            <button type="button" class="btn-preset" data-pool="64">64명</button>
+          </div>
+        </div>
+
+        <div class="dial-group">
+          <div class="dial-head">
+            <label for="dial-max-concurrent">동시 활성 세션 상한</label>
+            <strong id="val-max-concurrent">6명</strong>
+          </div>
+          <input id="dial-max-concurrent" type="range" min="1" max="64" step="1" value="6" />
+          <div class="preset-row">
+            <button type="button" class="btn-preset" data-concurrent="2">2명</button>
+            <button type="button" class="btn-preset" data-concurrent="4">4명</button>
+            <button type="button" class="btn-preset" data-concurrent="6">6명</button>
+            <button type="button" class="btn-preset" data-concurrent="12">12명</button>
+          </div>
         </div>
 
         <div class="dial-group">
@@ -190,6 +210,10 @@
           <label class="toggle-inline">
             <input type="checkbox" id="chk-paused" />
             <span>리젠 일시정지</span>
+          </label>
+          <label class="toggle-inline" title="목표 풀 상한에 묶이지 않고 동시 활성 세션 수만 제약">
+            <input type="checkbox" id="chk-limit-concurrent-only" />
+            <span>동시 활성만 제약</span>
           </label>
         </div>
 

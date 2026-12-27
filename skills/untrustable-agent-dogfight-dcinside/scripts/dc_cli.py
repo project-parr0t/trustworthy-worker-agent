@@ -133,10 +133,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument("--comment-delay", type=int, default=None, help="Target seconds between agent comments (0..60)")
     p.add_argument("--spawn-cooldown", type=int, default=None, help="Cooldown seconds between new 유동 spawns (0..120)")
-    p.add_argument("--target-pool", type=int, default=None, help="Desired active non-host fighters (2..10)")
+    p.add_argument("--target-pool", type=int, default=None, help="Desired active non-host fighters (2..64)")
     p.add_argument("--auto-recruit", choices=("on", "off"), default=None)
     p.add_argument("--paused", choices=("on", "off"), default=None)
     p.add_argument("--max-chars", type=int, default=None, help="Hard character cap for AI comments (60..400)")
+    p.add_argument("--max-concurrent", type=int, default=None, help="Max concurrently active/working agent sessions (1..64)")
+    p.add_argument("--limit-concurrent-only", choices=("on", "off"), default=None, help="Constrain only concurrent active sessions without target pool size cap")
 
     p = sub.add_parser("end-session", help="Close the gallery thread")
     _add_common(p)
@@ -223,6 +225,8 @@ def main() -> None:
                 auto_recruit=None if args.auto_recruit is None else (args.auto_recruit == "on"),
                 paused=None if args.paused is None else (args.paused == "on"),
                 max_comment_chars=args.max_chars,
+                max_concurrent_active=args.max_concurrent,
+                limit_concurrent_only=None if args.limit_concurrent_only is None else (args.limit_concurrent_only == "on"),
                 actor_nick="CLI 관리자",
             )
         elif cmd == "end-session":
