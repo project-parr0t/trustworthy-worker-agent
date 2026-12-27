@@ -235,6 +235,16 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("STALE", self.command("npm publish")["reason"])
         self.assertIn("STALE", self.stop("완료했습니다.")["reason"])
 
+    def test_bare_worker_call_keeps_evidence_without_adding_a_directive(self):
+        self.hook("PreInvocation", lastUserInput=REQUEST)
+        notice = str(self.hook("PreInvocation", lastUserInput="/epistemic-execution-audit"))
+        self.assertIn("Light", notice)
+        self.assertIn("FIDELITY_LOCK", notice)
+        self.assertEqual(self.command("npm publish")["decision"], "deny")
+        self.new_round()
+        self.submit()
+        self.check()
+
     def test_follow_up_directives_persist_across_hook_and_cli(self):
         self.hook("PreInvocation", lastUserInput=REQUEST)
         self.hook("PreInvocation", lastUserInput="Check the error path too")
@@ -290,14 +300,50 @@ class EvidenceTests(unittest.TestCase):
 
     def test_quiet_ordinary_work_and_explicit_opt_in(self):
         self.ledger.write_bytes(b"{bad ledger")
-        for prompt in ("Write documentation", "Set width to 100%", "동일한 제목을 써 주세요", "Change aspect ratio to 1:1"):
-            self.assertNotIn("FIDELITY EVIDENCE", str(self.hook("PreInvocation", lastUserInput=prompt)))
-            self.assertEqual(self.stop("Done"), {"decision": "allow"})
-            self.assertEqual(self.command("npm publish"), {"decision": "allow"})
+        for prompt in ("Write documentation", "Set width to 100%", "동일한 제목을 써 주세요",
+                       "Change aspect ratio to 1:1", "Use two identical strings", "간격을 동일하게 맞춰 줘",
+                       "안전수칙을 요약해줘", "Explain 'exact parity'.", "‘전수 검증’이 무슨 뜻이야?"):
+            with self.subTest(prompt=prompt):
+                notice = str(self.hook("PreInvocation", lastUserInput=prompt))
+                self.assertNotIn("FIDELITY EVIDENCE", notice)
+                self.assertNotIn("FIDELITY_LOCK", notice)
+                self.assertNotIn("EXHAUSTIVE_SCOPE", notice)
+                self.assertEqual(self.stop("Done"), {"decision": "allow"})
+                self.assertEqual(self.command("npm publish"), {"decision": "allow"})
         self.env["TWA_EVIDENCE_FILE"] = str(self.ledger)
         self.assertEqual(self.command("npm publish")["decision"], "deny")
         self.env["TWA_EVIDENCE_FILE"] = ""
         self.assertEqual(self.command("npm publish")["decision"], "deny")
+
+    def test_explicit_coverage_and_equivalence_still_lock(self):
+        for prompt, tag in (
+            ("Require 100% branch coverage", "EXHAUSTIVE_SCOPE"),
+            ("Raise test coverage to 100%", "EXHAUSTIVE_SCOPE"),
+            ("Test coverage must be 100%", "EXHAUSTIVE_SCOPE"),
+            ("100% 검증해 주세요", "EXHAUSTIVE_SCOPE"),
+            ("Preserve identical behavior", "FIDELITY_LOCK"),
+            ("Keep behavior identical", "FIDELITY_LOCK"),
+            ("Ensure 1:1 behavior", "FIDELITY_LOCK"),
+            ("동일한 동작을 보장해 줘", "FIDELITY_LOCK"),
+            ("결과가 동일한지 검증해줘", "FIDELITY_LOCK"),
+            ("1:1 재현해 주세요", "FIDELITY_LOCK"),
+        ):
+            with self.subTest(prompt=prompt):
+                notice = str(self.hook("PreInvocation", lastUserInput=prompt))
+                self.assertIn(tag, notice)
+                self.assertNotIn("FIDELITY EVIDENCE", notice)
+
+        notice = str(self.hook("PreInvocation", lastUserInput="Ensure 1:1 equivalence"))
+        self.assertIn("FIDELITY_LOCK", notice)
+        self.assertIn("FIDELITY EVIDENCE", notice)
+
+    def test_real_mandate_alongside_a_quoted_term_keeps_original_directive(self):
+        prompt = "Explain 'parity'. Let's ensure exact parity."
+        self.assertIn("FIDELITY EVIDENCE", str(self.hook("PreInvocation", lastUserInput=prompt)))
+        self.doc["directives"]["D"] = prompt
+        self.new_round()
+        self.submit()
+        self.check()
 
     def test_corrupt_db_does_not_pass(self):
         self.db.parent.mkdir()

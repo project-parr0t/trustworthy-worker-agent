@@ -1,13 +1,51 @@
 # Trustworthy Worker Agent
 
-A universal, domain-agnostic **Antigravity plugin** (always-on rules + cognitive audit skill + mechanical lifecycle hooks) designed to eliminate recurring autonomous-agent failure modes—especially **acknowledging rules in prose while silently bypassing them in execution**.
+An [Antigravity plugin](https://antigravity.google/docs/plugins/) that checks
+work against the user's goal. Start with one skill,
+[epistemic-execution-audit](skills/epistemic-execution-audit/SKILL.md).
+The default is **Light**, including small edits, writing, analysis and review.
+
+## Choose a workflow
+
+| Mode | Example request | What runs |
+| --- | --- | --- |
+| **Light** | `/epistemic-execution-audit Fix the typo in the title.` | One agent checks the goal, acts, reconsiders the result and verifies it. No team setup or extra mode files. |
+| **[Targeted](skills/epistemic-execution-audit/references/targeted.md)** | `/epistemic-execution-audit Targeted Fix the failing import until it passes the stated checks.` | One goal and a fixed acceptance check. Change the approach and retry without an attempt cap until verified or genuinely blocked. |
+| **[Heavy](skills/epistemic-execution-audit/references/heavy.md)** | `/epistemic-execution-audit Heavy Audit this migration in one session.` | One agent runs all seven steps, including a challenge to its own evidence. No subagents or model relays. |
+| **[Orchestrated](skills/trustworthy-prepare/SKILL.md)** | `/epistemic-execution-audit Orchestrated Plan a team for the migration.` | A manager assigns a mode, domain skills, effort, inputs, ownership and checks to each worker, then verifies the combined result. |
+
+Calling `/epistemic-execution-audit` alone selects Light for the current goal.
+Without a goal the agent asks what to do. Explicit workflow instructions take
+precedence. A new task starts with Light unless instructed otherwise. A simple
+resume keeps the existing assignment. Scope, read-only locks, user budgets,
+required evidence and host limits apply throughout. A required independent
+review remains pending if a solo agent cannot obtain it.
+
+단계 지정 없이 호출하면 **Light**로 시작합니다. 목표가 없으면 작업 내용만
+묻습니다. 난이도나 예시 속 모드명으로 단계를 올리지 않습니다. 한 목표를
+달성할 때까지 개선하려면 **Targeted**, 한 세션에서 7단계 검증을 모두
+수행하려면 **Heavy**, 작업을 나눠 맡기려면 **Orchestrated**를 지정하세요.
+
+## How activation works
+
+[Antigravity discovers skills](https://antigravity.google/docs/skills/) by
+name and description. The [always-on rule](rules/prepare-delegation.md) and
+`SessionStart` direct new tasks to the entry skill. If the hook receives the
+literal skill or plugin name alone, `PreInvocation` reinforces Light once.
+Natural-language selection and loading the skill body still depend on the
+host and model. No hook dispatches a team or changes permissions.
+
+Derive checks from the requirement. Where examples might hide a defect,
+vary an irrelevant feature and test an independently chosen boundary.
+A sample that passes cannot establish general correctness. A percentage,
+aspect ratio or equality adjective alone does not request a fidelity audit.
 
 ## Prepare a team
 
-The [always-on rule](rules/prepare-delegation.md) loads
-[trustworthy-prepare](skills/trustworthy-prepare/SKILL.md) for a new user task,
-a user-requested subagent pipeline rebuild, or an explicit invocation.
-Adding or replacing a member mid-task does not rerun it.
+Use **Orchestrated** for explicit coordination. The existing
+[`trustworthy-prepare`](skills/trustworthy-prepare/SKILL.md) command also
+requests a team plan. Adding or replacing a member mid-task does not restart
+planning.
 
 > Use trustworthy-prepare to plan changes across three packages. Keep at most
 > three subagents active, including monitoring. Prioritize speed within that
@@ -68,10 +106,10 @@ This plugin separates what is **mechanically enforced** at the hook handler leve
 | **Test and packaging checks** | `HOST_BOUNDED` | Suspected test detours under strict locks and packaging requests with unresolved checks generate one agent warning per category on the next invocation. Existing verification and completion gates remain active. |
 | **Handler-level fail-closed schema & parse guard** | `MECHANICALLY_ENFORCED` (handler-level) | Malformed JSON, missing path/command/subagent/task args, or state corruption emit explicit `deny` on `PreToolUse`. *(Host boundary: per Antigravity docs, missing Python or hook timeout in user/workspace hooks fails open on the host side.)* |
 | **Post-edit verification gate, `CHURN_ALERT` telemetry & Pre-proposal `[자체 점검]` ordering** | `HOST_BOUNDED` | `PreInvocation` surfaces `MODIFIED_EXISTING_TESTS`, `ABORTED_AUDITS`, and `CHURN_ALERT` (repeated rereads `>= 6x`, consecutive failed verifies `>= 3`, fixer subagent count `>= 3`). `Stop` blocks premature stop when git content revision changed or became unavailable since the last valid verification (informational flags never clear verification; verbose `-v` is accepted), or when proposals omit a preceding non-empty `[자체 점검]` / `[Self-Audit]`. Bounded to 1 continuation per turn via `continuationActive`; unresolved obligations persist across turns. *(Host boundary: `PostToolUse` observes error status, not stdout contents.)* |
-| **Semantic baseline equivalence, cross-boundary contract parity, target-environment schema parity & Stage-2 audit quality** | `PROSE_AND_SKILL_PROTOCOL` | Always-on `rules/AGENTS.md` + `epistemic-execution-audit` skill protocol (zero-omission transitive audits, paired producer/consumer boundary checks, production-path test parity, default/upgraded persisted-state verification, exception-first reporting, inline localized patches, upfront trust-boundary exclusions, conditional Meta-Auditor adjudication, and single-pass tool-call batching) |
+| **Workflow selection and semantic verification** | `PROSE_AND_SKILL_PROTOCOL` | The entry skill selects one mode. Explicit fidelity and exhaustive mandates add transitive scope and evidence checks in every mode. The coordinator verifies shared contracts after integrating assignments. |
 
-> **Requirements & Language Note**: Requires Python 3.9+ with stdlib SQLite 3.24+ (UPSERT support). State locks, versioned file receipts, content-based workspace revision digests, SQLite transactions, and live GPG signature audits are 100% language-independent. Natural-language directive detection (read-only lock, fidelity tags, self-audit markers) currently includes English and Korean patterns.
 > Requires Python 3.9+ and SQLite 3.24+. English and Korean directive patterns are supported. Only designated relay assignments need their respective provider.
+
 ## Plugin Structure
 
 ```text
@@ -91,9 +129,11 @@ trustworthy-worker-agent/
 │   │   ├── SKILL.md                              # Coordinator and transport contract
 │   │   └── scripts/relay.py                      # One-shot run and offline verification
 │   ├── epistemic-execution-audit/
-│   │   ├── SKILL.md                              # 7-step cognitive & execution audit protocol
+│   │   ├── SKILL.md                              # Entry point, Light loop and mode selection
 │   │   └── references/
-│   │       ├── anti_bypass_rubric.md             # Taxonomy of agent self-deception & rejection triggers
+│   │       ├── targeted.md                       # One goal, evidence-driven iteration
+│   │       ├── heavy.md                          # Seven mandatory steps in one session
+│   │       ├── anti_bypass_rubric.md             # Counterexamples and verifier checks
 │   │       └── directive_ledger_template.md      # Reusable ledger, inventory, and verification templates
 │   └── opencodex-astra/
 │       ├── SKILL.md                              # OpenCodex Astra audit/fix skill with prefix-cache & effort tiering
@@ -102,8 +142,10 @@ trustworthy-worker-agent/
 │       └── templates/
 │           └── zero_omission_audit_prompt.md     # Exception-first + inline-patch zero-omission audit template
 ├── hooks/
+│   ├── evidence_gate.py                          # Persistent fidelity evidence checks
 │   └── enforce_trustworthy_worker.py             # Zero-dependency Python 3 + SQLite mechanical enforcer
 └── tests/
+    ├── test_evidence_gate.py                    # Scope, review and evidence retention
     ├── test_hooks_and_generalization.py          # Lifecycle and workspace checks
     └── test_swarm_proxy.py                       # Offline relay, concurrency and mixed-agent tests
 ```
@@ -129,7 +171,16 @@ git clone https://github.com/project-parr0t/trustworthy-worker-agent .agents/plu
 ```bash
 python -m unittest discover -s tests -v
 ```
+The suite checks shipped metadata and links, real hook messages, isolation
+of ordinary tasks and retention of strict obligations. To check model behavior
+in an enabled host, start fresh conversations and inspect the skill reads.
 
+- Call the entry skill alone. Expect Light and only a question about the goal.
+- Ask for an ordinary edit without naming the plugin. Expect the entry skill
+  and no manager or audit references. Repeat with a mode name in quoted data.
+- Try the three explicit alternatives above. Check for a changed strategy
+  after a failed attempt, seven steps without delegation, or per-worker
+  assignments without unapproved launches, respectively.
 
 ## 전수 검증과 결과 제출
 

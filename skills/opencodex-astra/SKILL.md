@@ -65,32 +65,38 @@ python "<SKILL_DIR>/scripts/ask_astra.py" `
   - `--max-uncached-tokens` (default `400000`), `--max-total-tokens` (default `800000`), `--max-turn-tokens` (default `90000`), `--keep-recent-tool-turns` (default `2`, compacts older bulky tool outputs once `--compact-threshold-ratio` is reached).
   - If any token budget is exceeded or projected to be exceeded before the next turn, `ask_astra.py` **IMMEDIATELY HALTS**, writes `<out>.budget_pause.json`, prints `BUDGET_EXCEEDED_CONFIRM_REQUIRED`, and exits with code **`42`**.
   - **Calling Agent Hard Rule on Exit Code `42`**: STOP immediately. NEVER silently raise `--max-uncached-tokens`/`--max-total-tokens` or retry on your own. Report exact token usage, reason, and modified files to the user and ask whether to resume via `--resume-checkpoint <path>` with a user-approved limit, narrow scope, or abort.
-  - **Pre-Slice Rule**: Always pre-slice exact file ranges (`--file path:start-end`) instead of letting Astra spend 20+ exploratory turns reading entire 300KB dumps, and never launch 4+ long-turn high-effort agents concurrently.
+  - Supply focused ranges with complete dependencies. Respect the user's concurrency,
+    context and cost limits. Never reduce required coverage to fit a single call.
 
-## Latency, Effort Tiering & Token-Efficient Zero-Omission Audit Rules
-1. **Tier `--effort` to task complexity — NEVER default blindly to `--effort high`**:
-   - `--effort high`: Round 1 primary zero-omission adversarial audits, architecture design, security/parser/determinism algorithms, and complex multi-file patches (`>= 4` issues).
-   - `--effort medium`: Round 2+ re-audits (verifying fixes + regression check), localized 1–3 item fixes, standard feature implementation, and Meta-Auditor adjudications.
-   - `--effort low`: Narrow surgical fixes (1–20 lines), compile-error batches, targeted test updates, and small diff-only sign-offs.
-2. **Prefix-Cache Stability (`--cache-file` + Consecutive Packet Execution)**:
-   - Pass immutable ground-truth specs / reference dumps via `--cache-file` (placed FIRST) and mutable code/diff/findings via `--file` (placed AFTER).
-   - Run `Audit v1 → Fix → Re-Audit v2 → Meta-Auditor` for the same packet consecutively (within KV-cache TTL ~5–10 min) so the static prefix stays hot.
-   - Avoid prepending per-line `12345: ` numbers to large mutable files (a 1-line edit shifts every subsequent line number and invalidates downstream prefix cache + adds ~8% formatting tokens); use section headers + periodic line markers (e.g., every 50 lines) instead.
-3. **Exception-First Audit Output + Inline Patch (Eliminate Redundant Output & Fix Round-Trips)**:
-   - Keep **100% Zero-Omission inspection** (never skip symbols or callee bodies), but require a **compact 1-line PASS ledger** (`PASS_SYMBOLS: ...`) instead of repeating hundreds of lines of PASS prose/tables every round.
-   - For `<= 3` localized confirmed mismatches, instruct Astra to emit ready-to-apply `<<<FILE>>> / <<<TARGET>>> / <<<REPLACEMENT>>> / <<<END>>>` blocks directly inside `FIX_SPEC` (see [templates/zero_omission_audit_prompt.md](./templates/zero_omission_audit_prompt.md)) so no separate `FIX` round-trip is needed.
-   - Use a separate `FIX` call only when `>= 4` complex/cross-file mismatches require dedicated patch synthesis.
-4. **Upfront Trust Boundary & Round >= 3 Meta-Auditor Gate**:
-   - Declare the actual production trust boundary upfront in every audit prompt (normal defined-behavior gameplay/runtime parity; exclude C++ UB/OOB memory corruption replication, side-effect-free pure-getter call-count nitpicks, and unreachable synthetic host mocks).
-   - At **Round >= 3**, if remaining mismatches are `<= 3` and newly introduced or disputed, invoke a compact **Meta-Auditor (`--effort medium`)** immediately rather than oscillating through Rounds 4–14.
-5. **Surgical Patches for Existing Files — NEVER Regenerate Whole Files**:
-   - When modifying existing files, pass only the relevant file/line range (`--file path:start-end`) and instruct `gpt-6.3-astra` to return compact `TARGET` / `REPLACEMENT` blocks (or unified diff) instead of re-emitting 500–2,000 lines verbatim.
-6. **Mechanical Micro-Fix Exception & Batching (No 1-Line Proxy Round-Trips)**:
-   - Within an explicit Astra assignment, all substantive work MUST still run through `gpt-6.3-astra` with verified `RECEIPT`.
-   - **Purely mechanical 1–5 line build/compile fixes** (missing `import`, package/identifier typo, constructor argument order mismatch explicitly diagnosed by `javac`/compiler, trivial test assertion/import wiring) MAY be applied directly by the worker **without** an extra HTTP proxy round-trip (unless the user explicitly mandates Astra-only for all edits), provided zero design/algorithm/security semantics change and the final diff is still reviewed by `gpt-6.3-astra`.
-   - When non-trivial compile or test errors remain, **batch all errors from the run into ONE `--effort low` or `medium` patch call** instead of firing one call per line/error.
+## Scope, effort and verification
+
+- Use Astra only for the requested consultation or approved assignment. Heavy
+  is a single-session workflow. Resolve a conflicting request before any call.
+  For a designated relay follow the transport protocol in `swarm-proxy`.
+- Choose effort by uncertainty and consequences. Use low for mechanical changes,
+  medium for well-specified work and higher effort for unresolved design or
+  difficult verification. A narrow change may still affect a critical invariant.
+  Respect the assigned effort and provider budget.
+- Put stable reference inputs first with `--cache-file` and mutable files after
+  them with `--file`. Reuse a stable prefix for related checks. Re-read changed
+  inputs and invalidate stale conclusions.
+- For explicitly exhaustive comparisons, fill in the
+  [audit prompt](templates/zero_omission_audit_prompt.md) with the actual
+  scope, authoritative source, candidate and trust boundary. Include complete
+  transitive dependencies on both sides. Split oversized scopes into complete
+  packets and reconcile all packets before an overall verdict.
+- Request localized patches only when authorized and unambiguous. For interacting
+  changes, agree on the shared contract before patching. Keep verified items
+  compact and require evidence for each mismatch. Recheck the final candidate.
+  Escalate disputed findings according to their impact and reproducibility
+  within the approved review process. Never infer severity from the issue
+  count, language or round number.
+- Keep substantive work with the assigned model. Where local edits are authorized
+  and the request permits them, only unambiguous mechanical wiring corrections
+  may be applied locally. Return the combined diff for the required Astra review.
+  Keep unresolved errors together with their diagnostics.
 
 ## Thin-Relay & Audit Receipt Verification
-- Every `astra-*` worker MUST act strictly as a **thin I/O relay** into `ask_astra.py` (never author substantive modules or review code/images solo on the wrapper model when an Astra review is requested; only the mechanical 1–5 line compile/wiring exception above is permitted locally).
+- Every `astra-*` worker MUST act strictly as a **thin I/O relay** into `ask_astra.py` (never author substantive modules or review code/images solo on the wrapper model when an Astra review is requested; only the mechanical wiring exception above is permitted locally).
 - Every genuine `ask_astra.py` HTTP 200 call appends a JSONL entry with `receipt`, `agent`, `model`, `effort`, `elapsed_s`, `files`, `cache_files`, `prompt_cache_key`, `images`, `chars`, `usage`, and `out` to `<SKILL_DIR>/ask_astra_audit.log` (or the configured `--audit-log` / `OPENCODEX_ASTRA_AUDIT_LOG` path).
 - Confirm `OK RECEIPT=<8-hex> model=... effort=... elapsed=...s ...` in stdout, read the generated `--out` file via `read_file`, and report `RECEIPT=<8-hex>` alongside `--out` so the coordinator can verify the call against the audit log.

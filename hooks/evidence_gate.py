@@ -13,7 +13,7 @@ from typing import Any
 
 
 DEFAULT_FILE = "trustworthy-evidence.json"
-# Deliberately narrower than the advisory tags ("100%", "identical", etc.).
+# Only explicit fidelity mandates open a ledger. Coverage tags alone do not.
 FIDELITY = re.compile(
     r"\b(?:exact|full|semantic|behavioral|functional|pixel[- ]perfect)\s+(?:parity|equivalence|fidelity)\b"
     r"|\bzero[- ]omissions?\b|\bexhaustive\s+(?:audit|verification|review|parity)\b"
@@ -35,6 +35,16 @@ CLAIM = re.compile(
     r"|(?<!미)(?:완료|통과|달성|확보|해결|검증됨|배포\s*가능|일치합니다|동등합니다)", re.I,
 )
 BLOCKER = re.compile(r"\b(?:BLOCKED|INCOMPLETE|UNVERIFIED)\b|차단|미검증|미완료|보류|진행할 수 없", re.I)
+
+
+def is_term_query(prompt: str) -> bool:
+    """Exclude standalone requests about a quoted term, never mixed directives."""
+    literal = r"""(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|“[^”\n]+”|‘[^’\n]+’)"""
+    return bool(re.fullmatch(
+        rf"(?:(?:please\s+)?(?:explain|define|translate|what\s+does)\s+{literal}(?:\s+mean)?"
+        rf"|{literal}\s*(?:이|가|은|는|을|를)?\s*(?:무슨\s*뜻|설명|번역)(?:이야|인가요|해\s*줘|해\s*주세요)?)[.!? ]*",
+        prompt.strip(), re.I,
+    ))
 
 
 def location(cwd: str, supplied: str = "") -> Path:

@@ -129,6 +129,34 @@ class TestManifestAndHygiene(unittest.TestCase):
         self.assertLess(len(rule_bytes), 24000, f"rules/AGENTS.md is {len(rule_bytes)} bytes (>= 24,000)")
         self.assertGreater(len(rule_bytes), 1000)
 
+    def test_skill_discovery_and_mode_resources(self) -> None:
+        # Inspect the shipped discovery surface, separately from hook behavior.
+        entry = REPO_ROOT / "skills" / "epistemic-execution-audit" / "SKILL.md"
+        manager = REPO_ROOT / "skills" / "trustworthy-prepare" / "SKILL.md"
+        rule = (REPO_ROOT / "rules" / "prepare-delegation.md").read_text(encoding="utf-8")
+        self.assertRegex(rule, r"(?m)^trigger: always_on$")
+        self.assertIn(entry.parent.name, rule)
+        self.assertIn("Light", rule)
+        for skill in (entry, manager):
+            header, body = skill.read_text(encoding="utf-8").split("\n---\n", 1)
+            self.assertIn(f"name: {skill.parent.name}\n", header)
+            description = header.split("description:", 1)[1]
+            self.assertLessEqual(len(description), 1024)
+            self.assertLess(len(body.encode()), 24000)
+            if skill == entry:
+                self.assertRegex(" ".join(description.split()), r"(?i)defaults? to Light\b")
+            for mode in ("Light", "Targeted", "Heavy", "Orchestrated"):
+                self.assertIn(mode, body)
+            for link in re.findall(r"\]\(([^)]+\.md)\)", body):
+                self.assertTrue((skill.parent / link).is_file(), link)
+
+        body = entry.read_text(encoding="utf-8")
+        self.assertIn("## Light\n", body)
+        for path in ("references/targeted.md", "references/heavy.md", "../trustworthy-prepare/SKILL.md"):
+            self.assertIn(f"]({path})", body)
+        heavy = (entry.parent / "references" / "heavy.md").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?m)^## (\d+)\.", heavy), list("1234567"))
+
     def test_no_hardcoded_local_paths_or_uuids(self) -> None:
         uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
         local_user_re = re.compile(r"(?:C:\\Users\\|/Users/|/home/[a-zA-Z0-9._-]+/)")
@@ -194,7 +222,31 @@ class TestMechanicalHooks(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn("injectSteps", out)
+        self.assertIn("epistemic-execution-audit", str(out))
+        self.assertIn("Light", str(out))
         self.assertTrue((self.plugin_data / "state" / "enforcer_state.sqlite3").is_file())
+
+    def test_bare_call_defaults_once_without_overriding_arguments_or_task_data(self) -> None:
+        def invoke(prompt, number=0):
+            payload = self.base_payload("PreInvocation", invocationNum=number, lastUserInput=prompt)
+            return run_hook(payload, plugin_data=self.plugin_data)
+
+        for prompt in ("/epistemic-execution-audit", " Epistemic-Execution-Audit ", "trustworthy-worker-agent"):
+            with self.subTest(prompt=prompt):
+                message = invoke(prompt)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("epistemic-execution-audit", message)
+                self.assertIn("Light", message)
+                self.assertNotIn("trustworthy-prepare", message)
+                self.assertEqual(invoke(prompt, 1), {})
+        for prompt in ("/epistemic-execution-audit Heavy", "/trustworthy-prepare",
+                       "Explain /epistemic-execution-audit", "Translate 'Orchestrated'"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(invoke(prompt), {})
+
+        invoke("Read-only review with 100% branch coverage")
+        notice = str(invoke("/epistemic-execution-audit"))
+        for tag in ("Light", "READ_ONLY_AUDIT_LOCK", "EXHAUSTIVE_SCOPE"):
+            self.assertIn(tag, notice)
 
     def test_malformed_json_missing_args_and_stop_error_termination(self) -> None:
         rc, out, _ = run_hook_raw(

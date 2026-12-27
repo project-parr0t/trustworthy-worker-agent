@@ -1,16 +1,17 @@
 ---
 trigger: always_on
+description: Load epistemic-execution-audit for new tasks or direct calls. Default to Light.
 ---
 
-# Prepare the team at task boundaries
+# Task routing
 
-As the coordinator, load and follow **trustworthy-prepare** in three cases only:
+Load **epistemic-execution-audit** at the start of each new user task, even a
+small one, and on direct invocation of the skill or Trustworthy Worker Agent.
+Default to **Light** without a mode instruction. A bare call with no active
+objective needs only the objective. Do not propose a team by default.
 
-- The user starts a new top-level task, including a distinct objective in an existing conversation.
-- The user asks to rebuild or reorganize the subagent pipeline for the current task.
-- The user explicitly requests the skill by name.
-
-During an existing task, creating or replacing a subagent, dispatching another
-wave, resuming, or checking status does not itself trigger preparation. Keep
-the current approval limits in force. Delegates receiving assignments do not
-start a new preparation cycle or recursively form teams.
+Only explicit team planning, delegation, pipeline rebuilds or a direct
+**trustworthy-prepare** request select **Orchestrated**. Respect a solo
+constraint. A resume, status check or member replacement continues the
+existing assignment without new preparation. Workers use the assigned mode
+or Light and never form teams. Designated relay agents only transport packets.

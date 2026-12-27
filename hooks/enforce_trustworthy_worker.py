@@ -56,6 +56,7 @@ MAX_AUDIT_REPORT_BYTES = 2 * 1024 * 1024
 FILE_REREAD_CHURN_THRESHOLD = 6
 CONSECUTIVE_CHURN_THRESHOLD = 3
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent).resolve()
+ENTRY_SKILL = "epistemic-execution-audit"
 
 # Tool name aliases across Antigravity surfaces (2.0 / CLI / IDE).
 READ_TOOLS = {"read_file", "view_file"}
@@ -110,10 +111,26 @@ EXPLICIT_WRITE_UNLOCK_PATTERNS = [
 ]
 
 # High-priority user directives to pin at the start of a turn (English & Korean).
+# These tags affect verification gates even without a ledger. Require a fidelity
+# or scope cue for ambiguous ratios, percentages and equality adjectives.
 DIRECTIVE_PATTERNS = [
-    ("FIDELITY_LOCK", re.compile(r"(1\s*:\s*1|동일하게|동일한|exact\s+parity|identical|zero\s+omission|하나도\s*빠짐\s*없이|빠짐없이|전수)", re.IGNORECASE)),
+    ("FIDELITY_LOCK", re.compile(
+        evidence_gate.FIDELITY.pattern
+        + r"|(?:하나도\s*)?빠짐\s*없이|전수\s*(?:확인|검사|분석|테스트|리뷰)"
+        r"|\b(?:identical|1\s*:\s*1)\s+(?:behaviou?r|functionality|outputs?|results?)\b"
+        r"|\b(?:behaviou?r(?:ally)?|functionality|outputs?|results?)\s+(?:must\s+be\s+|is\s+)?identical\b"
+        r"|동일한\s*(?:동작|기능|결과|출력)|(?:동작|기능|결과|출력)[을를이가]?\s*동일"
+        r"|(?<!\d)1\s*:\s*1(?!\d)\s*(?:구현|재현|복제|대응|port\b|replica\b|reproduction\b)",
+        re.IGNORECASE,
+    )),
     ("NO_FABRICATION", re.compile(r"(임의로\s*(?:추가|수정|변경|판단)|fabricat|guess|invent|자의적)", re.IGNORECASE)),
-    ("EXHAUSTIVE_SCOPE", re.compile(r"(전수\s*조사|전부|100%|exhaustive|complete\s+scope|모든\s*(?:파일|항목|로직))", re.IGNORECASE)),
+    ("EXHAUSTIVE_SCOPE", re.compile(
+        r"전수\s*조사|전부|exhaustive|complete\s+scope|모든\s*(?:파일|항목|로직)"
+        r"|(?<!\d)100\s*%\s*(?:(?:\w+\s+)?coverage\b|of\s+(?:all\s+)?(?:cases|tests|files|paths|endpoints)\b"
+        r"|verification\b|parity\b|검증|점검|비교|커버리지|동등)"
+        r"|(?:\bcoverage\b|커버리지|검증)\s*(?:to|of|at|must\s+be|[:=])?\s*100\s*%",
+        re.IGNORECASE,
+    )),
 ]
 
 # Affirmative modification verbs & broad negative guard for target-bound anti-tampering.
@@ -763,7 +780,7 @@ def extract_active_directives(user_input: str, auth_mode: str) -> list[str]:
     tags: list[str] = []
     if auth_mode == "READ_ONLY":
         tags.append("READ_ONLY_AUDIT_LOCK")
-    if user_input:
+    if user_input and not evidence_gate.is_term_query(user_input):
         for label, pattern in DIRECTIVE_PATTERNS:
             if pattern.search(user_input):
                 tags.append(label)
@@ -1284,7 +1301,8 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
                         "[Trustworthy Worker Enforcer Active] Lifecycle guards are active for persistent "
                         "read-only locks, versioned direct-read Verify-Before-Write receipts, "
                         "target-bound anti-tampering, content-revision "
-                        "verification tracking, and pre-proposal self-audit checks. Obey rules/AGENTS.md."
+                        "verification tracking, and pre-proposal self-audit checks. Obey rules/AGENTS.md. "
+                        f"Load {ENTRY_SKILL} for new user tasks. Default to Light unless instructed otherwise."
                     )
                 }
             }
@@ -1299,13 +1317,24 @@ def workspace_key(payload: dict[str, Any]) -> str:
     return resolve_path(root or os.getcwd())
 
 
+def is_bare_worker_call(prompt: str) -> bool:
+    return prompt.strip().casefold().removeprefix("/") in {ENTRY_SKILL, "trustworthy-worker-agent"}
+
+
+def keeps_task_scope(prompt: str) -> bool:
+    """A bare skill call changes the workflow without adding a requirement."""
+    return is_bare_worker_call(prompt) or bool(re.fullmatch(
+        r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*", prompt.strip(), re.I
+    ))
+
+
 def fidelity_file(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> Path | None:
     """Pin per conversation and workspace. Never infer a scope from a stray file."""
     cwd = str(payload.get("cwd") or "")
     key = workspace_key(payload)
     scopes = state["evidenceScopes"]
     prompt = str(payload.get("lastUserInput") or "")
-    mandate = bool(evidence_gate.FIDELITY.search(prompt))
+    mandate = bool(evidence_gate.FIDELITY.search(prompt)) and not evidence_gate.is_term_query(prompt)
     explicit = os.environ.get("TWA_EVIDENCE_FILE", "").strip()
     if key not in scopes and not (mandate or explicit):
         return None
@@ -1315,9 +1344,7 @@ def fidelity_file(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.
     if explicit and evidence_gate.location(key) != path:
         raise ValueError("Fidelity ledger path changed during an active workflow")
     first = payload["hookEventName"] == "PreInvocation" and not payload.get("invocationNum")
-    neutral = re.fullmatch(r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*",
-                           prompt.strip(), re.I)
-    if mandate or (first and prompt.strip() and not neutral):
+    if mandate or (first and prompt.strip() and not keeps_task_scope(prompt)):
         evidence_gate.journal(conn, path, prompt)
     repo_key = repo_state_key(cwd) if state["activeAuditSubagentsByRepo"] or state["abortedAuditsByRepo"] else ""
     reasons = []
@@ -1367,11 +1394,15 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any], conn: 
 
     if invocation_num == 0:
         reset_task_poll_tracker(state)
+        # Reinforce literal, argument-free calls only. The skill interprets
+        # natural-language intent. Never infer a mode from words in task data.
+        if is_bare_worker_call(user_input):
+            notices.append(
+                f"Load {ENTRY_SKILL} in Light mode. Use the current objective or ask only for the missing goal."
+            )
         auth_mode = update_authorization_mode(user_input, state)
         directives = extract_active_directives(user_input, auth_mode)
-        # A neutral continuation of a delegated batch retains its original constraints.
-        if re.fullmatch(r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*",
-                        user_input.strip(), re.IGNORECASE):
+        if keeps_task_scope(user_input):
             directives.extend(tag for tag in state.get("lockedDirectives", [])
                               if tag != "READ_ONLY_AUDIT_LOCK" and tag not in directives)
         if ledger:
