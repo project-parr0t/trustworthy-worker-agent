@@ -61,6 +61,29 @@ RULE_REMINDER = (
     "Apply rules/AGENTS.md and rules/prepare-delegation.md from skill load through reporting. "
     "Restore missing rules and the active assignment before proceeding."
 )
+MODE_SHORTCUT_SKILLS = {
+    "trustworthy-agent-light": "Light",
+    "trustworthy-agent-targeted": "Targeted",
+    "trustworthy-agent-heavy": "Heavy",
+    "trustworthy-agent-orchestrated": "Orchestrated",
+    "trustworthy-agent-swarm": "Swarm",
+    "trustworthy-agent-dogfighting": "swarm_dogfighting",
+}
+SHELL_CHAIN_OR_REDIRECT_RE = re.compile(r"(?:[;&|<>`\r\n]|\$\()")
+PLUGIN_INSTALL_DIR_MARKERS = (
+    "/.gemini/config/plugins",
+    "/.agents/plugins",
+    "/_agents/plugins",
+)
+PROTECTED_PLUGIN_BASENAMES = (
+    "hooks.json",
+    "enforce_trustworthy_worker.py",
+    "evidence_gate.py",
+    "update_plugin.py",
+    "agents.md",
+    "plugin.json",
+    "skill.md",
+)
 
 # Tool name aliases across Antigravity surfaces (2.0 / CLI / IDE).
 READ_TOOLS = {"read_file", "view_file"}
@@ -148,12 +171,13 @@ POLICY_NEGATION_PATTERN = re.compile(
 )
 
 # Mutating shell commands / redirections explicitly denied during READ_ONLY mode.
+GIT_GLOBAL_OPTS = r"(?:(?:-[cC]\s+(?:[^-\s;|&]+\s+)?)|(?:--(?:git-dir|work-tree)(?:=\S+|\s+\S+)?\s+))*"
 MUTATING_SHELL_PATTERNS = [
-    re.compile(r"\bgit\s+(?:add|stage|commit|push|reset|revert|cherry-pick|rebase|merge|apply|am|rm|mv|clean|restore|switch|stash\s+(?:drop|pop|apply|push|save))\b", re.IGNORECASE),
-    re.compile(r"\bgit\s+checkout\b", re.IGNORECASE),
-    re.compile(r"\bgit\s+branch\s+(?:-[dDmMcC]\b|--(?:delete|move|copy|set-upstream|unset-upstream)\b|[^-\s])", re.IGNORECASE),
-    re.compile(r"\bgit\s+remote\s+(?:add|rename|remove|rm|set-url|set-head|prune)\b", re.IGNORECASE),
-    re.compile(r"\bgit\s+config\s+(?:--(?:global|local|system|worktree)\s+)?(?:--(?:unset|replace-all|add)\b|[^-\s]+\s+\S+)", re.IGNORECASE),
+    re.compile(rf"\bgit\s+{GIT_GLOBAL_OPTS}(?:add|stage|commit|push|pull|reset|revert|cherry-pick|rebase|merge|apply|am|rm|mv|clean|restore|switch|stash\s+(?:drop|pop|apply|push|save))\b", re.IGNORECASE),
+    re.compile(rf"\bgit\s+{GIT_GLOBAL_OPTS}checkout\b", re.IGNORECASE),
+    re.compile(rf"\bgit\s+{GIT_GLOBAL_OPTS}branch\s+(?:-[dDmMcC]\b|--(?:delete|move|copy|set-upstream|unset-upstream)\b|[^-\s])", re.IGNORECASE),
+    re.compile(rf"\bgit\s+{GIT_GLOBAL_OPTS}remote\s+(?:add|rename|remove|rm|set-url|set-head|prune)\b", re.IGNORECASE),
+    re.compile(rf"\bgit\s+{GIT_GLOBAL_OPTS}config\s+(?:--(?:global|local|system|worktree)\s+)?(?:--(?:unset|replace-all|add)\b|[^-\s]+\s+\S+)", re.IGNORECASE),
     re.compile(r"(?:^|[;&|]\s*)(?:rm|del|erase|rmdir|mv|move|cp|copy|mkdir|touch)\s+", re.IGNORECASE),
     re.compile(r"\b(?:Remove-Item|Set-Content|Add-Content|Out-File|Clear-Content|Move-Item|Copy-Item|New-Item)\b", re.IGNORECASE),
     re.compile(r"\bsed\s+-i\b", re.IGNORECASE),
@@ -810,7 +834,7 @@ def classify_protected_policy_resource(path_str: str, cwd: str) -> str:
         return "plugin_source"
     if "/trustworthy-worker-agent/" in lower_posix:
         base = os.path.basename(lower_posix)
-        if base in {"hooks.json", "enforce_trustworthy_worker.py", "evidence_gate.py", "agents.md", "plugin.json", "skill.md"}:
+        if base in set(PROTECTED_PLUGIN_BASENAMES):
             return "plugin_source"
     return ""
 
@@ -1023,6 +1047,152 @@ def collect_unverified_packaging_reasons(cwd: str, state: dict[str, Any]) -> lis
     return reasons
 
 
+def _command_tokens_preserving_paths(cmd: str) -> list[str]:
+    """Tokenize a shell command while keeping Windows backslash path separators intact."""
+    try:
+        raw_tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    except ValueError:
+        return []
+    cleaned: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {"'", '"'}:
+            tok = tok[1:-1]
+        cleaned.append(tok)
+    return cleaned
+
+
+def _is_inside_plugin_install_dir(path_str: str, cwd: str) -> bool:
+    if not path_str:
+        return False
+    resolved = resolve_path(path_str, cwd)
+    if is_subpath(resolved, str(PLUGIN_ROOT), cwd):
+        return True
+    posix_lower = resolved.replace("\\", "/").lower()
+    for marker in PLUGIN_INSTALL_DIR_MARKERS:
+        if posix_lower == marker or posix_lower.endswith(marker) or f"{marker}/" in posix_lower:
+            return True
+    return False
+
+
+def _executable_stem(token: str) -> str:
+    base = os.path.basename(token.replace("\\", "/")).lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def is_official_plugin_update_command(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> bool:
+    """Allow ONLY canonical non-chained plugin update commands when affirmatively requested."""
+    if state.get("authMode") == "READ_ONLY" or SHELL_CHAIN_OR_REDIRECT_RE.search(cmd or ""):
+        return False
+    unquoted_user = strip_quoted_segments(user_input or "")
+    if not unquoted_user.strip() or POLICY_NEGATION_PATTERN.search(unquoted_user):
+        return False
+    if not (POLICY_MODIFY_VERB_PATTERN.search(unquoted_user) or re.search(r"(\bupgrade\b|최신)", unquoted_user, re.I)):
+        return False
+    lower_user = unquoted_user.lower()
+    if not any(m in lower_user for m in ("trustworthy-worker-agent", "plugin", "플러그인", "update_plugin.py")):
+        return False
+
+    tokens = _command_tokens_preserving_paths(cmd)
+    if not tokens:
+        return False
+    exe = _executable_stem(tokens[0])
+
+    # Form A: python [-B] <PLUGIN_ROOT>/scripts/update_plugin.py [--check]
+    if exe in {"python", "python3", "py"}:
+        idx = 1
+        if idx < len(tokens) and tokens[idx] == "-B":
+            idx += 1
+        if idx >= len(tokens):
+            return False
+        script_path = resolve_path(tokens[idx], cwd)
+        expected_script = resolve_path(str(PLUGIN_ROOT / "scripts" / "update_plugin.py"), cwd)
+        if os.path.normcase(script_path) != os.path.normcase(expected_script):
+            return False
+        tail = tokens[idx + 1 :]
+        return tail == [] or tail == ["--check"]
+
+    # Form B: git [-C <PLUGIN_ROOT>] pull --ff-only [origin main]
+    if exe == "git":
+        idx = 1
+        plugin_root_resolved = resolve_path(str(PLUGIN_ROOT), cwd)
+        if idx + 1 < len(tokens) and tokens[idx] == "-C":
+            target_dir = resolve_path(tokens[idx + 1], cwd)
+            idx += 2
+        else:
+            target_dir = resolve_path(cwd, cwd) if cwd else ""
+        if not target_dir or os.path.normcase(target_dir) != os.path.normcase(plugin_root_resolved):
+            return False
+        tail = tokens[idx:]
+        return tail in (["pull", "--ff-only"], ["pull", "--ff-only", "origin", "main"])
+
+    return False
+
+
+def is_authorized_dev_repo_git_command(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> bool:
+    """Allow safe git add/stage/commit/merge --ff-only in an external dev checkout only."""
+    if state.get("authMode") == "READ_ONLY" or SHELL_CHAIN_OR_REDIRECT_RE.search(cmd or ""):
+        return False
+    cmd_lower = (cmd or "").lower()
+    if "config.json" in cmd_lower:
+        return False
+    state_db_path = get_state_db_path()
+    state_markers = {
+        state_db_path.name.lower(),
+        str(state_db_path).lower(),
+        str(state_db_path.parent).lower(),
+        "enforcer_state.sqlite3",
+    }
+    if any(m and m in cmd_lower for m in state_markers):
+        return False
+
+    unquoted_user = strip_quoted_segments(user_input or "")
+    if not unquoted_user.strip() or POLICY_NEGATION_PATTERN.search(unquoted_user):
+        return False
+    if not (
+        POLICY_MODIFY_VERB_PATTERN.search(unquoted_user)
+        or re.search(r"(\b(?:commit|stage|merge|sync)\b|커밋|반영|동기화)", unquoted_user, re.I)
+    ):
+        return False
+    lower_user = unquoted_user.lower()
+    allowed_user_markers = ("trustworthy-worker-agent", "plugin", "플러그인", *PROTECTED_PLUGIN_BASENAMES)
+    if not any(m in lower_user for m in allowed_user_markers):
+        return False
+
+    tokens = _command_tokens_preserving_paths(cmd)
+    if not tokens or _executable_stem(tokens[0]) != "git":
+        return False
+    sub_idx = 1
+    if sub_idx + 1 < len(tokens) and tokens[sub_idx] == "-C":
+        target_dir = tokens[sub_idx + 1]
+        sub_idx += 2
+    else:
+        target_dir = cwd
+    if not target_dir or _is_inside_plugin_install_dir(target_dir, cwd):
+        return False
+    if sub_idx >= len(tokens):
+        return False
+    subcmd = tokens[sub_idx].lower()
+    if subcmd in {"add", "stage", "commit"}:
+        return True
+    if subcmd == "merge" and sub_idx + 1 < len(tokens) and tokens[sub_idx + 1] == "--ff-only":
+        return True
+    return False
+
+
+def _is_updater_script_execution(cmd: str) -> bool:
+    """Detect any shell segment attempting to execute scripts/update_plugin.py via Python."""
+    segments = [s.strip() for s in re.split(r"(?:&&|\|\||;|\n|\|)", cmd or "") if s.strip()]
+    for seg in segments:
+        if any(p.search(seg) for p in PASSIVE_CMD_PATTERNS):
+            continue
+        tokens = _command_tokens_preserving_paths(seg)
+        if tokens and _executable_stem(tokens[0]) in {"python", "python3", "py"} and any(
+            os.path.basename(t.replace("\\", "/")).lower() == "update_plugin.py" for t in tokens[1:]
+        ):
+            return True
+    return False
+
+
 def command_denial(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -> str | None:
     """Return a hard denial reason, or defer to normal host policy."""
     unquoted = strip_quoted_segments(cmd)
@@ -1033,13 +1203,22 @@ def command_denial(cmd: str, user_input: str, state: dict[str, Any], cwd: str) -
     cmd_lower = cmd.lower()
     if any(m and m in cmd_lower for m in state_markers) and any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
         return "ANTI-TAMPERING BLOCKED: Mutating or deleting the enforcement state database is unconditionally forbidden."
+    if is_official_plugin_update_command(cmd, user_input, state, cwd):
+        return None
+    if _is_updater_script_execution(cmd):
+        return (
+            "ANTI-TAMPERING BLOCKED: Executing update_plugin.py requires an explicit, unchained, "
+            "affirmative update request from the user (and is blocked in READ_ONLY mode)."
+        )
+    if is_authorized_dev_repo_git_command(cmd, user_input, state, cwd):
+        return None
     plugin_root_lower = str(PLUGIN_ROOT).lower()
     touches_policy_shell = (
         plugin_root_lower in cmd_lower
         or bool(re.search(r"(?:trustworthy-worker-agent|\.gemini[/\\]config[/\\]config\.json)", cmd, re.IGNORECASE))
     )
     if touches_policy_shell and any(p.search(unquoted) for p in MUTATING_SHELL_PATTERNS):
-        protected_names = ("hooks.json", "enforce_trustworthy_worker.py", "evidence_gate.py", "agents.md", "plugin.json", "skill.md", "config.json")
+        protected_names = (*PROTECTED_PLUGIN_BASENAMES, "config.json")
         mentioned = [
             n for n in protected_names if re.search(rf"(?<![a-z0-9_.-]){re.escape(n)}(?![a-z0-9_.-])", cmd_lower)
         ]
@@ -1330,15 +1509,27 @@ def workspace_key(payload: dict[str, Any]) -> str:
     return resolve_path(root or os.getcwd())
 
 
+def bare_mode_shortcut(prompt: str) -> str:
+    return MODE_SHORTCUT_SKILLS.get(prompt.strip().casefold().removeprefix("/"), "")
+
+
 def is_bare_worker_call(prompt: str) -> bool:
-    return prompt.strip().casefold().removeprefix("/") in {ENTRY_SKILL, "trustworthy-worker-agent"}
+    return prompt.strip().casefold().removeprefix("/") in {
+        ENTRY_SKILL,
+        "trustworthy-worker-agent",
+        "trustworthy-agent-light",
+    }
 
 
 def keeps_task_scope(prompt: str) -> bool:
     """A bare skill call changes the workflow without adding a requirement."""
-    return is_bare_worker_call(prompt) or bool(re.fullmatch(
-        r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*", prompt.strip(), re.I
-    ))
+    return (
+        is_bare_worker_call(prompt)
+        or bool(bare_mode_shortcut(prompt))
+        or bool(re.fullmatch(
+            r"(?:계속(?:해|해줘| 진행해)?|진행해|continue|proceed|keep going)[.! ]*", prompt.strip(), re.I
+        ))
+    )
 
 
 def fidelity_file(payload: dict[str, Any], state: dict[str, Any], conn: sqlite3.Connection) -> Path | None:
@@ -1417,6 +1608,10 @@ def handle_pre_invocation(payload: dict[str, Any], state: dict[str, Any], conn: 
         if is_bare_worker_call(user_input):
             notices.append(
                 f"Load {ENTRY_SKILL} in Light mode. Use the current objective or ask only for the missing goal."
+            )
+        elif bare_mode := bare_mode_shortcut(user_input):
+            notices.append(
+                f"Explicit user mode command selected ({bare_mode}). Use the current objective or ask only for the missing goal."
             )
         auth_mode = update_authorization_mode(user_input, state)
         directives = extract_active_directives(user_input, auth_mode)

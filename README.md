@@ -5,7 +5,7 @@ that helps agents check their work against your request. It starts with one
 agent in **Light** mode. You can ask for a deeper solo review, divide work
 among specialists, or have independent reviewers challenge each other's findings.
 
-[Install](#install) | [Choose a mode](#choose-a-mode) | [Run a panel](#run-a-panel) | [Check evidence](#check-evidence) | [Run tests](#run-tests)
+[Install](#install) | [Update](#update) | [Choose a mode](#choose-a-mode) | [Run a panel](#run-a-panel) | [Check evidence](#check-evidence) | [Run tests](#run-tests)
 
 ## Install
 
@@ -36,6 +36,22 @@ For **all workspaces**, clone into the global plugin directory.
 git clone https://github.com/project-parr0t/trustworthy-worker-agent.git ~/.gemini/config/plugins/trustworthy-worker-agent
 ```
 
+## Update
+
+Run the official updater from the plugin root. It only accepts the canonical
+repository URL from `plugin.json` and stages legacy non-Git replacements in the
+OS temp directory strictly outside any `plugins/` folder so Antigravity never
+auto-loads a duplicate copy.
+
+```sh
+python -B scripts/update_plugin.py --check
+python -B scripts/update_plugin.py
+```
+
+For clean Git installations, `git pull --ff-only origin main` is also allowed
+when explicitly requested. Avoid creating staging or backup copies inside
+`~/.gemini/config/plugins/` or `.agents/plugins/`.
+
 ## Try it
 
 Start a new conversation and enter this prompt in Antigravity.
@@ -53,18 +69,20 @@ Use the slash command when you want to invoke the skill explicitly.
 
 ## Choose a mode
 
-Put the mode after `/epistemic-execution-audit` and before your request.
+Put the mode after `/epistemic-execution-audit` and before your request, or use
+the matching explicit user shortcut (`/trustworthy-agent-*`). Shortcut commands
+are for direct user invocation only; automatic selection still defaults to Light.
 A new task defaults to Light. A resumed task keeps its assignment. Quoting a
 mode name in the material under review leaves the current mode unchanged.
 
-| Mode | When to use it | How it finishes |
-| --- | --- | --- |
-| [Light](skills/epistemic-execution-audit/SKILL.md#light) | A focused edit, calculation, or review | One agent does the work, questions a key assumption, and checks the result. |
-| [Targeted](skills/epistemic-execution-audit/references/targeted.md) | One goal with a clear acceptance test | One agent changes its approach until the test passes or no permitted approach remains. There is no fixed retry limit. |
-| [Heavy](skills/epistemic-execution-audit/references/heavy.md) | A thorough audit in one session | One agent completes all seven steps, including a review of its own evidence, without delegating or consulting another model. |
-| [Orchestrated](skills/trustworthy-prepare/SKILL.md) | Separate assignments that must work together | A coordinator assigns owners, skills, effort, and checks, then verifies the integrated result. |
-| [Swarm](skills/epistemic-execution-audit/references/swarm.md) | Independent expert reviews of the same work | At least two auditors test each other's claims and report findings and unresolved disagreements. |
-| [`swarm_dogfighting`](skills/epistemic-execution-audit/references/swarm_dogfighting.md) | An explicit request for adversarial debate until agreement | Participants defend different positions and revise one proposal until everyone agrees or the moderator reports an impasse. |
+| Mode | User command | When to use it | How it finishes |
+| --- | --- | --- | --- |
+| [Light](skills/epistemic-execution-audit/SKILL.md#light) | `/trustworthy-agent-light` | A focused edit, calculation, or review | One agent does the work, questions a key assumption, and checks the result. |
+| [Targeted](skills/epistemic-execution-audit/references/targeted.md) | `/trustworthy-agent-targeted` | One goal with a clear acceptance test | One agent changes its approach until the test passes or no permitted approach remains. There is no fixed retry limit. |
+| [Heavy](skills/epistemic-execution-audit/references/heavy.md) | `/trustworthy-agent-heavy` | A thorough audit in one session | One agent completes all seven steps, including a review of its own evidence, without delegating or consulting another model. |
+| [Orchestrated](skills/trustworthy-prepare/SKILL.md) | `/trustworthy-agent-orchestrated` | Separate assignments that must work together | A coordinator assigns owners, skills, effort, and checks, then verifies the integrated result. |
+| [Swarm](skills/epistemic-execution-audit/references/swarm.md) | `/trustworthy-agent-swarm` | Independent expert reviews of the same work | At least two auditors test each other's claims and report findings and unresolved disagreements. |
+| [`swarm_dogfighting`](skills/epistemic-execution-audit/references/swarm_dogfighting.md) | `/trustworthy-agent-dogfighting` | An explicit request for adversarial debate until agreement | Participants defend different positions and revise one proposal until everyone agrees or the moderator reports an impasse. |
 
 With **Targeted**, name the failure and a behavior you want to preserve.
 

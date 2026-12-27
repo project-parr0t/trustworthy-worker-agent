@@ -41,6 +41,12 @@ to recommend a mode without launching it. List Swarm on AGY or whenever availabl
 - **Orchestrated** — for other team coordination or pipeline rebuilds,
   load [trustworthy-prepare](../trustworthy-prepare/SKILL.md) as manager.
 
+Users may also invoke modes directly with `/trustworthy-agent-light`,
+`/trustworthy-agent-targeted`, `/trustworthy-agent-heavy`,
+`/trustworthy-agent-orchestrated`, `/trustworthy-agent-swarm`, or
+`/trustworthy-agent-dogfighting`. Those shortcuts are explicit user entry
+points only and must never be auto-selected.
+
 Both panel modes follow [panel procedures](references/panel.md). Use the
 shared board when available, otherwise exchange agent messages. Only a
 top-level team coordinator may delegate. Workers follow their assigned solo

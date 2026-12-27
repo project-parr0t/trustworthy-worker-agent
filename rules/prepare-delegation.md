@@ -14,6 +14,9 @@ their stated purpose.
 
 Honor explicit choices. Interpret instructions in context, ignoring quoted,
 negated and incidental names. Resolve incompatible requests before dispatch.
+Explicit user mode commands (`/trustworthy-agent-light`, `-targeted`, `-heavy`,
+`-orchestrated`, `-swarm`, `-dogfighting`) select that mode directly and must
+never be auto-selected.
 
 - **Prepare** or a mode recommendation request loads **trustworthy-prepare**
   for advice. Include Swarm on AGY or when available. Advice alone never

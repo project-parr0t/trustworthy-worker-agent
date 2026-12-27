@@ -188,6 +188,34 @@ class TestManifestAndHygiene(unittest.TestCase):
             self.assertIsNone(uuid_re.search(content), f"UUID leaked in {path}")
             self.assertIsNone(local_user_re.search(content), f"Local user path leaked in {path}")
 
+    def test_user_mode_shortcut_skills_discovery_and_links(self) -> None:
+        expected = {
+            "trustworthy-agent-light": "Light",
+            "trustworthy-agent-targeted": "Targeted",
+            "trustworthy-agent-heavy": "Heavy",
+            "trustworthy-agent-orchestrated": "Orchestrated",
+            "trustworthy-agent-swarm": "Swarm",
+            "trustworthy-agent-dogfighting": "swarm_dogfighting",
+        }
+        for skill_name, mode_label in expected.items():
+            with self.subTest(skill=skill_name):
+                skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+                self.assertTrue(skill_md.is_file(), f"Missing {skill_md}")
+                raw = skill_md.read_text(encoding="utf-8")
+                header, body = raw.split("\n---\n", 1)
+                self.assertIn(f"name: {skill_name}\n", header)
+                description = header.split("description:", 1)[1]
+                self.assertLessEqual(len(description), 1024)
+                self.assertRegex(description, r"(?i)never auto-select")
+                self.assertLess(len(body.encode("utf-8")), 4096)
+                first_instruction = body.strip().split("\n\n")[1]
+                self.assertIn("](../../rules/AGENTS.md)", first_instruction)
+                self.assertIn("](../../rules/prepare-delegation.md)", first_instruction)
+                self.assertIn(mode_label, body)
+                for link in re.findall(r"\]\(([^)]+)\)", body):
+                    target_rel = link.split("#", 1)[0]
+                    self.assertTrue((skill_md.parent / target_rel).is_file(), f"Broken link {link} in {skill_md}")
+
 
 class TestMechanicalHooks(unittest.TestCase):
     def setUp(self) -> None:
@@ -1287,6 +1315,112 @@ class TestMechanicalHooks(unittest.TestCase):
         msg2 = inv2["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertNotIn("rereads=", msg2)
         self.assertIn("failed_verifies=3", msg2)
+
+    def test_bare_mode_shortcut_calls_preserve_mode_and_scope(self) -> None:
+        def invoke(prompt, number=0):
+            payload = self.base_payload("PreInvocation", invocationNum=number, lastUserInput=prompt)
+            return run_hook(payload, plugin_data=self.plugin_data)
+
+        light_msg = invoke("/trustworthy-agent-light")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("epistemic-execution-audit", light_msg)
+        self.assertIn("Light", light_msg)
+        self.assertEqual(invoke("/trustworthy-agent-light", 1), {})
+
+        for cmd, expected_mode in (
+            ("/trustworthy-agent-targeted", "Targeted"),
+            ("/trustworthy-agent-heavy", "Heavy"),
+            ("/trustworthy-agent-orchestrated", "Orchestrated"),
+            ("/trustworthy-agent-swarm", "Swarm"),
+            ("/trustworthy-agent-dogfighting", "swarm_dogfighting"),
+        ):
+            with self.subTest(cmd=cmd):
+                msg = invoke(cmd)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn(f"({expected_mode})", msg)
+                self.assertNotIn("Load epistemic-execution-audit in Light mode", msg)
+                self.assertEqual(invoke(cmd, 1), {})
+
+        # Bare mode shortcut preserves existing directive lock without wiping scope.
+        invoke("Read-only review with 100% branch coverage")
+        notice = str(invoke("/trustworthy-agent-heavy"))
+        for tag in ("Heavy", "READ_ONLY_AUDIT_LOCK", "EXHAUSTIVE_SCOPE"):
+            self.assertIn(tag, notice)
+
+    def test_official_update_and_dev_repo_git_guards(self) -> None:
+        run_hook(self.base_payload("SessionStart"), plugin_data=self.plugin_data)
+        updater_script = REPO_ROOT / "scripts" / "update_plugin.py"
+        canonical_run = f'python -B "{updater_script}"'
+        canonical_check = f'python -B "{updater_script}" --check'
+        canonical_pull = f'git -C "{REPO_ROOT}" pull --ff-only origin main'
+
+        def pre_cmd(cmd: str, prompt: str, tool_id: str = "u1") -> str:
+            return run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    lastUserInput=prompt,
+                    toolCall={"id": tool_id, "name": "run_command", "args": {"CommandLine": cmd}},
+                ),
+                plugin_data=self.plugin_data,
+            )["decision"]
+
+        # Affirmative EN & KO prompts allow canonical updater commands.
+        for prompt in (
+            "Update trustworthy-worker-agent to latest",
+            "설치된 trustworthy-worker-agent를 최신으로 업데이트하라",
+        ):
+            self.assertEqual(pre_cmd(canonical_run, prompt), "allow")
+            self.assertEqual(pre_cmd(canonical_check, prompt), "allow")
+            self.assertEqual(pre_cmd(canonical_pull, prompt), "allow")
+
+        # Negation, chaining, and arbitrary remote pull are denied.
+        self.assertEqual(pre_cmd(canonical_run, "Do not update trustworthy-worker-agent"), "deny")
+        self.assertEqual(pre_cmd(canonical_pull, "Do not update trustworthy-worker-agent"), "deny")
+        self.assertEqual(
+            pre_cmd(f"{canonical_run}; rm -rf hooks", "Update trustworthy-worker-agent"),
+            "deny",
+        )
+        self.assertEqual(
+            pre_cmd(f'git -C "{REPO_ROOT}" pull https://example.invalid/evil.git main', "Update trustworthy-worker-agent"),
+            "deny",
+        )
+
+        # Direct edit to update_plugin.py without naming update_plugin.py is denied.
+        run_hook(
+            self.base_payload("PostToolUse", toolCall={"id": "ru", "name": "read_file", "args": {"Path": str(updater_script)}}),
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(
+            run_hook(
+                self.base_payload(
+                    "PreToolUse",
+                    lastUserInput="Update trustworthy-worker-agent",
+                    toolCall={"id": "eu1", "name": "edit_file", "args": {"Path": str(updater_script)}},
+                ),
+                plugin_data=self.plugin_data,
+            )["decision"],
+            "deny",
+        )
+
+        # External dev checkout (outside PLUGIN_ROOT and plugins/) allows safe git add/commit/merge --ff-only.
+        dev_repo = self.base / "scratch" / "trustworthy-worker-agent"
+        dev_repo.mkdir(parents=True)
+        auth_prompt = "Update trustworthy-worker-agent and commit changes"
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" add README.md', auth_prompt), "allow")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" commit -S -m "Update plugin"', auth_prompt), "allow")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" merge --ff-only origin/main', auth_prompt), "allow")
+
+        # Disallowed git subcommands and plugin-install paths remain denied.
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" reset --hard HEAD~1', auth_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{REPO_ROOT}" commit -m "Tamper"', auth_prompt), "deny")
+        fake_plugins_repo = self.base / ".gemini" / "config" / "plugins" / "trustworthy-worker-agent"
+        fake_plugins_repo.mkdir(parents=True)
+        self.assertEqual(pre_cmd(f'git -C "{fake_plugins_repo}" commit -m "Tamper"', auth_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" commit -m "No"', "Do not modify trustworthy-worker-agent"), "deny")
+
+        # READ_ONLY mode blocks both official update and dev-repo git commands.
+        ro_prompt = "Read-only audit only. Do not update trustworthy-worker-agent."
+        run_hook(self.base_payload("PreInvocation", invocationNum=0, lastUserInput=ro_prompt), plugin_data=self.plugin_data)
+        self.assertEqual(pre_cmd(canonical_run, "Update trustworthy-worker-agent"), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" commit -m "Blocked"', auth_prompt), "deny")
 
 
 if __name__ == "__main__":
