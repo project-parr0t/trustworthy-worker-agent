@@ -607,8 +607,10 @@ body.theme-dark .lock-badge { color: #93c5fd; }
 
 .switch-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 6px 10px;
   padding: 6px 0 4px;
   border-top: 1px dashed var(--dc-border-light);
 }
@@ -677,6 +679,112 @@ body.theme-dark .stat-num { color: #93c5fd; }
 .heat-label-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--dc-muted); margin-bottom: 4px; }
 .heat-bar { height: 8px; background: var(--dc-border-light); border-radius: 999px; overflow: hidden; }
 .heat-fill { height: 100%; background: linear-gradient(90deg, #f59e0b, #ef4444); transition: width 0.3s ease; }
+.heat-fill-board { background: linear-gradient(90deg, #3b82f6, #6366f1); }
+
+.board-posts-card {
+  background: var(--dc-card);
+  border: 1px solid var(--dc-border);
+  border-top: 2px solid var(--dc-navy);
+  margin-bottom: 12px;
+}
+
+.board-posts-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--dc-border-light);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.board-posts-title { display: flex; align-items: center; gap: 6px; }
+.board-posts-actions { display: flex; align-items: center; gap: 6px; }
+.board-posts-sort {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--dc-border);
+  border-radius: 4px;
+  background: var(--dc-card);
+  color: var(--dc-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.board-posts-sort:focus { outline: none; border-color: var(--dc-navy); }
+.btn-new-post { border-color: var(--dc-navy); color: var(--dc-navy); font-weight: 700; }
+body.theme-dark .btn-new-post { color: #93c5fd; }
+
+.board-posts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.board-posts-pager {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--dc-border-light);
+  background: var(--dc-surface);
+}
+
+.pager-btn {
+  min-width: 28px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--dc-border);
+  border-radius: 4px;
+  background: var(--dc-card);
+  color: var(--dc-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pager-btn:hover:not(:disabled) { border-color: var(--dc-navy); color: var(--dc-navy); }
+body.theme-dark .pager-btn:hover:not(:disabled) { color: #93c5fd; }
+.pager-btn.active { background: var(--dc-navy); border-color: var(--dc-navy); color: #fff; }
+.pager-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.pager-info { margin-left: 6px; font-size: 11px; color: var(--dc-muted); }
+
+.board-post-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px dashed var(--dc-border-light);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.board-post-row:hover { background: var(--dc-surface); }
+.board-post-row.active { background: rgba(59, 72, 144, 0.1); font-weight: 700; }
+body.theme-dark .board-post-row.active { background: rgba(99, 102, 241, 0.18); }
+
+.board-post-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.board-post-no { color: var(--dc-muted); font-size: 11px; flex-shrink: 0; }
+.board-post-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-post-cnt { color: var(--dc-red); font-size: 11.5px; font-weight: 700; flex-shrink: 0; }
+
+.board-post-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.board-post-author { font-size: 11px; color: var(--dc-muted); }
+.board-post-active { font-size: 11px; color: var(--dc-op); font-weight: 600; }
+
+.temp-pill {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.temp-hot { background: rgba(239, 68, 68, 0.16); color: #dc2626; }
+.temp-warm { background: rgba(245, 158, 11, 0.18); color: #b45309; }
+.temp-cool { background: var(--dc-surface); color: var(--dc-muted); }
+body.theme-dark .temp-hot { color: #f87171; }
+body.theme-dark .temp-warm { color: #fbbf24; }
 
 .pacing-summary {
   margin-top: 8px;

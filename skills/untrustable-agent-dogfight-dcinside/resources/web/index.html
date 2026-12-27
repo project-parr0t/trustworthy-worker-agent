@@ -26,6 +26,26 @@
 
   <main class="dc-layout">
     <section class="dc-main">
+      <section id="board-posts-card" class="board-posts-card hidden">
+        <div class="board-posts-head">
+          <div class="board-posts-title">
+            <span>게시판 글 목록</span>
+            <span id="board-posts-count" class="side-sub">1개</span>
+          </div>
+          <div class="board-posts-actions">
+            <select id="board-posts-sort" class="board-posts-sort" aria-label="게시글 정렬">
+              <option value="newest">최신 글 순</option>
+              <option value="active">최근 댓글 순</option>
+              <option value="hot">화력 순</option>
+              <option value="oldest">오래된 순</option>
+            </select>
+            <button type="button" id="btn-new-post" class="btn-mini btn-new-post hidden">새 글 쓰기</button>
+          </div>
+        </div>
+        <ul id="board-posts-list" class="board-posts-list"></ul>
+        <nav id="board-posts-pager" class="board-posts-pager hidden" aria-label="게시글 목록 페이지"></nav>
+      </section>
+
       <article class="post-card" id="post-top">
         <header class="post-header">
           <div class="post-title-row">
@@ -106,7 +126,7 @@
 
         <form id="user-comment-form" class="comment-form sticky-composer">
           <div class="form-row">
-            <input id="user-nick" type="text" maxlength="24" value="ㅇㅇ(127.0)" placeholder="닉네임" aria-label="닉네임" />
+            <input id="user-nick" type="text" maxlength="24" value="" placeholder="닉네임" aria-label="닉네임" />
             <span id="char-counter" class="char-counter">0자</span>
             <div id="reply-indicator" class="reply-indicator hidden">
               <span id="reply-target-text"></span>
@@ -228,6 +248,10 @@
             <input type="checkbox" id="chk-limit-concurrent-only" />
             <span>동시 활성만 제약</span>
           </label>
+          <label class="toggle-inline" title="AI와 유저가 별도 주제의 새 게시글을 열 수 있도록 허용 (기본 OFF)">
+            <input type="checkbox" id="chk-allow-multi-post" />
+            <span>멀티 게시글 허용</span>
+          </label>
         </div>
 
         <div class="control-row">
@@ -247,7 +271,7 @@
         <div class="stats-grid">
           <div class="stat-box">
             <div class="stat-num" id="stat-active">0</div>
-            <div class="stat-label">활성 유동</div>
+            <div class="stat-label" id="stat-active-label">활성 유동</div>
           </div>
           <div class="stat-box">
             <div class="stat-num" id="stat-retired">0</div>
@@ -264,10 +288,17 @@
         </div>
         <div class="heat-wrap">
           <div class="heat-label-row">
-            <span>떡밥 온도</span>
+            <span>현재 글 온도</span>
             <span id="heat-text">활활 타는 중</span>
           </div>
           <div class="heat-bar"><div id="heat-fill" class="heat-fill" style="width: 100%"></div></div>
+        </div>
+        <div id="board-heat-wrap" class="heat-wrap hidden">
+          <div class="heat-label-row">
+            <span>게시판 전체 온도</span>
+            <span id="board-heat-text">활활 타는 중</span>
+          </div>
+          <div class="heat-bar"><div id="board-heat-fill" class="heat-fill heat-fill-board" style="width: 100%"></div></div>
         </div>
         <div id="pacing-summary" class="pacing-summary">댓글 간격 6초 · 상한 220자</div>
       </div>

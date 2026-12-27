@@ -19,6 +19,7 @@ from dc_db import (  # noqa: E402
     cast_vote,
     claim_agent_init,
     connect_db,
+    create_post,
     default_db_path,
     end_session,
     file_report,
@@ -26,6 +27,7 @@ from dc_db import (  # noqa: E402
     get_agent_feed,
     get_host_status,
     init_db,
+    list_posts,
     make_unique_db_path,
     mod_action,
     new_session,
@@ -64,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", default="")
     p.add_argument("--body", default="")
     p.add_argument("--gaechu-threshold", type=int, default=5)
+    p.add_argument("--allow-multi-post", action="store_true", help="Allow AI and users to open additional posts on the board (default OFF)")
     p.add_argument("--context-dir", action="append", default=None, help="Read-only folder path for context grounding (repeatable)")
     p.add_argument("--context-image", action="append", default=None, help="Read-only image path for context grounding (repeatable)")
     p.add_argument("--context-note", default="", help="Optional context guidance note")
@@ -77,6 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nick", required=True)
     p.add_argument("--role", choices=("op", "commenter", "host"), default="commenter")
     p.add_argument("--archetype", default="")
+    p.add_argument("--style-code", default="")
+    p.add_argument("--max-active-posts", type=int, default=None, help="Preferred max concurrent posts for this agent (default auto 1-2, rarely 3-4)")
+    p.add_argument("--post-opener", type=int, choices=(0, 1), default=None, help="Optional post-opener affinity (1=more likely to open spin-off posts, default auto ~25%)")
+    p.add_argument("--patience-limit", type=int, default=None, help="Optional base comment patience before fatigue/retire (default auto personality-sampled)")
+    p.add_argument("--patience-decay-min", type=int, default=None, help="Optional patience decay window in minutes (default auto personality-sampled)")
+    p.add_argument("--retire-style", default="", help="Optional natural retire tendency description")
     p.add_argument("--stance-label", default="")
     p.add_argument("--prompt", default=None)
     p.add_argument("--prompt-file", type=Path, default=None)
@@ -91,18 +100,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent", required=True)
     p.add_argument("--title", required=True)
     p.add_argument("--body", required=True)
+    p.add_argument("--post-id", type=int, default=None)
+
+    p = sub.add_parser("create-post", help="Create a new topic post on the gallery board (requires allow_multi_post)")
+    _add_common(p)
+    p.add_argument("--agent", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--body", required=True)
+    p.add_argument("--topic", default="")
+
+    p = sub.add_parser("list-posts", help="List posts and post/board temperatures")
+    _add_common(p)
+    p.add_argument("--agent", default=None, help="Optional caller agent ID (enables strict user blinding)")
 
     p = sub.add_parser("feed", help="Fetch blind recent comments & post counts (no secret prompts)")
     _add_common(p)
     p.add_argument("--agent", required=True)
     p.add_argument("--last", type=int, default=15)
     p.add_argument("--since-id", type=int, default=0)
+    p.add_argument("--post-id", type=int, default=None)
 
     p = sub.add_parser("comment", help="Post a comment or nested reply")
     _add_common(p)
     p.add_argument("--agent", required=True)
     p.add_argument("--body", required=True)
     p.add_argument("--reply-to", type=int, default=None)
+    p.add_argument("--post-id", type=int, default=None)
 
     p = sub.add_parser("vote", help="Cast 개추(up) or 비추(down) on the post or a comment")
     _add_common(p)
@@ -110,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", choices=("post", "comment"), required=True)
     p.add_argument("--target-id", type=int, default=0)
     p.add_argument("--type", dest="vote_type", choices=("up", "down"), required=True)
+    p.add_argument("--post-id", type=int, default=None)
 
     p = sub.add_parser("report", help="File a report against a comment for 완장 review")
     _add_common(p)
@@ -146,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-concurrent", type=int, default=None, help="Max concurrently active/working agent sessions (1..64)")
     p.add_argument("--limit-concurrent-only", choices=("on", "off"), default=None, help="Constrain only concurrent active sessions without target pool size cap")
     p.add_argument("--spice", choices=("mild", "normal", "hardcore"), default=None, help="Gallery spice level (default hardcore)")
+    p.add_argument("--allow-multi-post", choices=("on", "off"), default=None, help="Allow creating additional posts on the board")
 
     p = sub.add_parser("pick-persona", help="Sample a non-overlapping persona from the 80x120 DC + 8x4 Expert catalog")
     _add_common(p)
@@ -205,6 +230,7 @@ def main() -> None:
                 title=args.title,
                 body=args.body,
                 gaechu_threshold=args.gaechu_threshold,
+                allow_multi_post=bool(args.allow_multi_post),
                 context_dirs=args.context_dir,
                 context_images=args.context_image,
                 context_note=args.context_note,
@@ -227,17 +253,27 @@ def main() -> None:
                 archetype=args.archetype,
                 stance_label=args.stance_label,
                 secret_prompt=secret_prompt,
+                style_code=args.style_code,
+                max_active_posts=args.max_active_posts,
+                post_opener=args.post_opener,
+                patience_limit=args.patience_limit,
+                patience_decay_min=args.patience_decay_min,
+                retire_style=args.retire_style,
             )
         elif cmd == "init":
             res = claim_agent_init(conn, args.session, args.agent)
         elif cmd == "set-post":
-            res = set_post(conn, args.session, args.agent, args.title, args.body)
+            res = set_post(conn, args.session, args.agent, args.title, args.body, post_id=args.post_id)
+        elif cmd == "create-post":
+            res = create_post(conn, args.session, args.agent, args.title, args.body, topic=args.topic)
+        elif cmd == "list-posts":
+            res = list_posts(conn, args.session, blind_user=bool(args.agent))
         elif cmd == "feed":
-            res = get_agent_feed(conn, args.session, args.agent, last_n=args.last, since_id=args.since_id)
+            res = get_agent_feed(conn, args.session, args.agent, last_n=args.last, since_id=args.since_id, post_id=args.post_id)
         elif cmd == "comment":
-            res = add_comment(conn, args.session, args.agent, args.body, parent_id=args.reply_to)
+            res = add_comment(conn, args.session, args.agent, args.body, parent_id=args.reply_to, post_id=args.post_id)
         elif cmd == "vote":
-            res = cast_vote(conn, args.session, args.agent, args.target, args.target_id, args.vote_type)
+            res = cast_vote(conn, args.session, args.agent, args.target, args.target_id, args.vote_type, post_id=args.post_id)
         elif cmd == "report":
             res = file_report(conn, args.session, args.agent, args.comment_id, args.reason)
         elif cmd == "retire":
@@ -268,14 +304,18 @@ def main() -> None:
                 max_concurrent_active=args.max_concurrent,
                 limit_concurrent_only=None if args.limit_concurrent_only is None else (args.limit_concurrent_only == "on"),
                 spice_level=args.spice,
+                allow_multi_post=None if args.allow_multi_post is None else (args.allow_multi_post == "on"),
                 actor_nick="CLI 관리자",
             )
         elif cmd == "pick-persona":
-            from dc_personas import DEFAULT_SPICE_LEVEL, catalog_summary, detect_tech_domain, pick_persona  # noqa: E402
+            from dc_personas import DEFAULT_SPICE_LEVEL, catalog_summary, detect_tech_domain, get_register_family, pick_persona  # noqa: E402
             if args.catalog_stats:
                 res = catalog_summary()
             else:
                 used_archs: list[str] = []
+                used_regs: list[str] = []
+                used_cads: list[str] = []
+                used_fams: list[str] = []
                 resolved_spice = args.spice
                 resolved_domain = args.domain
                 try:
@@ -294,18 +334,34 @@ def main() -> None:
                                 topic=str(s_row["topic"] or ""),
                                 has_context_dir=has_ctx_dir,
                             )
-                    used_archs = [
-                        str(r["archetype"])
-                        for r in conn.execute(
-                            "SELECT archetype FROM agents WHERE session_id = ? AND status = 'active' AND role IN ('op', 'commenter') AND archetype != ''",
-                            (sid_opt,),
-                        ).fetchall()
-                    ]
+                    active_meta_rows = conn.execute(
+                        "SELECT archetype, style_code FROM agents WHERE session_id = ? AND status = 'active' AND role IN ('op', 'commenter')",
+                        (sid_opt,),
+                    ).fetchall()
+                    used_archs = [str(r["archetype"]) for r in active_meta_rows if str(r["archetype"] or "").strip()]
+                    used_regs = []
+                    used_cads = []
+                    used_fams = []
+                    for r in active_meta_rows:
+                        sc = str(r["style_code"] or "").strip()
+                        if not sc:
+                            continue
+                        parts = [p.strip() for p in sc.split(":") if p.strip()]
+                        if parts:
+                            used_regs.append(parts[0])
+                            fam = get_register_family(parts[0])
+                            if fam:
+                                used_fams.append(fam)
+                        if len(parts) > 1:
+                            used_cads.append(parts[1])
                 except Exception:
                     if resolved_domain == "auto":
                         resolved_domain = "general"
                 res = pick_persona(
                     used_archetypes=used_archs,
+                    used_registers=used_regs,
+                    used_cadences=used_cads,
+                    used_families=used_fams,
                     spice_level=resolved_spice or DEFAULT_SPICE_LEVEL,
                     domain=resolved_domain if resolved_domain in ("general", "tech") else "general",
                     force_expert=args.expert,

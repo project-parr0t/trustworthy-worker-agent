@@ -23,7 +23,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 sys.dont_write_bytecode = True
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -36,8 +36,10 @@ from dc_db import (  # noqa: E402
     add_control_event,
     cast_vote,
     connect_db,
+    create_post,
     default_db_path,
     file_report,
+    get_or_create_localhost_nick,
     get_or_create_visitor_profile,
     get_public_state,
     get_session_context_image_path,
@@ -59,6 +61,19 @@ def _is_port_in_use_error(exc: OSError) -> bool:
     return exc.errno in (errno.EADDRINUSE, 10048) or getattr(exc, "winerror", None) == 10048
 
 
+def _is_client_disconnect_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+        return True
+    if isinstance(exc, OSError):
+        return (
+            exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED)
+            or getattr(exc, "winerror", None) in (10053, 10054)
+        )
+    return False
+
+
 class GalleryHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     # On Windows, SO_REUSEADDR allows a second server to silently bind the same port.
@@ -74,6 +89,11 @@ class GalleryHTTPServer(ThreadingHTTPServer):
     def shutdown(self) -> None:
         self.stop_event.set()
         super().shutdown()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if _is_client_disconnect_error(sys.exc_info()[1]):
+            return
+        super().handle_error(request, client_address)
 
     def local_url(self) -> str:
         return f"http://127.0.0.1:{self.server_port}"
@@ -112,19 +132,36 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
     def _format_visitor_cookie(self, token: str) -> tuple[str, str]:
         return ("Set-Cookie", f"{VISITOR_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax")
 
+    def _parse_post_id_query(self, query: str) -> int | None:
+        qs = parse_qs(query or "")
+        raw = (qs.get("post_id") or [None])[0]
+        if raw and str(raw).isdigit() and int(raw) > 0:
+            return int(raw)
+        return None
+
     def _resolve_viewer(
         self,
         conn: sqlite3.Connection | None = None,
     ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
         if self._is_localhost():
+            default_nick = "ㅇㅇ(211.1)"
+            own_conn = conn is None
+            active_conn = connect_db(self.server.db_path) if own_conn else conn
+            try:
+                default_nick = get_or_create_localhost_nick(active_conn, self.server.fixed_session_id)
+            except Exception:
+                pass
+            finally:
+                if own_conn:
+                    active_conn.close()
             return (
                 {
                     "is_localhost": True,
                     "is_visitor": False,
                     "locked_nick": False,
                     "agent_id": None,
-                    "display_nick": "ㅇㅇ(127.0)",
-                    "default_nick": "ㅇㅇ(127.0)",
+                    "display_nick": default_nick,
+                    "default_nick": default_nick,
                     "status": "active",
                     "ban_reason": None,
                     "local_url": self.server.local_url(),
@@ -260,7 +297,7 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _handle_stream(self) -> None:
+    def _handle_stream(self, post_id: int | None = None) -> None:
         viewer, extra_headers = self._resolve_viewer()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -276,7 +313,7 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
             while not self.server.stop_event.is_set():
                 conn = connect_db(self.server.db_path)
                 try:
-                    state = get_public_state(conn, self.server.fixed_session_id)
+                    state = get_public_state(conn, self.server.fixed_session_id, post_id=post_id)
                 except GalleryError as exc:
                     err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False)
                     self.wfile.write(f"event: empty\ndata: {err_payload}\n\n".encode("utf-8"))
@@ -330,9 +367,10 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
             self._serve_static(path[len("/static/"):])
             return
         if path == "/api/state":
+            post_id = self._parse_post_id_query(parsed.query)
             conn = connect_db(self.server.db_path)
             try:
-                state = get_public_state(conn, self.server.fixed_session_id)
+                state = get_public_state(conn, self.server.fixed_session_id, post_id=post_id)
                 viewer, extra_headers = self._resolve_viewer(conn)
                 state["viewer"] = viewer
                 self._send_json(HTTPStatus.OK, {"ok": True, "data": state}, extra_headers=extra_headers)
@@ -342,7 +380,7 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                 conn.close()
             return
         if path == "/api/stream":
-            self._handle_stream()
+            self._handle_stream(post_id=self._parse_post_id_query(parsed.query))
             return
         if path.startswith("/api/context/image/"):
             idx_str = path[len("/api/context/image/"):]
@@ -405,6 +443,8 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/user/comment":
                 parent_raw = data.get("parent_id")
                 parent_id = int(parent_raw) if parent_raw not in (None, "", 0, "0") else None
+                post_raw = data.get("post_id")
+                post_id = int(post_raw) if post_raw not in (None, "", 0, "0") else None
                 res = add_comment(
                     conn,
                     session_id=self.server.fixed_session_id,
@@ -413,8 +453,22 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                     parent_id=parent_id,
                     display_nick_override=nick,
                     is_user=True,
+                    post_id=post_id,
+                )
+            elif path == "/api/user/post":
+                res = create_post(
+                    conn,
+                    session_id=self.server.fixed_session_id,
+                    agent_id=actor_id,
+                    title=str(data.get("title") or ""),
+                    body=str(data.get("body") or ""),
+                    topic=str(data.get("topic") or ""),
+                    is_user=True,
+                    display_nick_override=nick,
                 )
             elif path == "/api/user/vote":
+                post_raw = data.get("post_id")
+                post_id = int(post_raw) if post_raw not in (None, "", 0, "0") else None
                 res = cast_vote(
                     conn,
                     session_id=self.server.fixed_session_id,
@@ -424,6 +478,7 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                     vote_type=str(data.get("vote_type") or ""),
                     is_user=True,
                     display_nick_override=nick,
+                    post_id=post_id,
                 )
             elif path == "/api/user/report":
                 res = file_report(
@@ -456,6 +511,7 @@ class GalleryRequestHandler(BaseHTTPRequestHandler):
                     max_concurrent_active=data.get("max_concurrent_active"),
                     limit_concurrent_only=data.get("limit_concurrent_only"),
                     spice_level=data.get("spice_level"),
+                    allow_multi_post=data.get("allow_multi_post"),
                     actor_nick="로컬 관리자",
                 )
             elif path == "/api/admin/context":

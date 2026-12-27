@@ -2,6 +2,12 @@
   const el = (id) => document.getElementById(id);
 
   let currentState = null;
+  const BOARD_POSTS_PAGE_SIZE = 5;
+  const VALID_POST_SORTS = new Set(["newest", "active", "hot", "oldest"]);
+  const savedPostSort = localStorage.getItem("dc_gallery_post_sort") || "newest";
+  let boardPostsSort = VALID_POST_SORTS.has(savedPostSort) ? savedPostSort : "newest";
+  let selectedPostId = null;
+  let boardPostsPage = 1;
   let replyTargetId = null;
   let activeFilter = "all";
   let nickFilter = "";
@@ -130,8 +136,154 @@
   el("btn-clear-nick").addEventListener("click", () => setNickFilter(""));
 
   function userNick() {
-    const fallback = (currentState && currentState.viewer && currentState.viewer.default_nick) || "ㅇㅇ(127.0)";
+    const fallback = (currentState && currentState.viewer && currentState.viewer.default_nick) || "";
     return (el("user-nick").value || fallback).trim() || fallback;
+  }
+
+  function currentPostId() {
+    if (selectedPostId) return selectedPostId;
+    if (currentState && currentState.post_id) return currentState.post_id;
+    return null;
+  }
+
+  function switchPost(postId) {
+    const pid = Number(postId);
+    if (!pid || pid === selectedPostId) return;
+    selectedPostId = pid;
+    replyTargetId = null;
+    el("reply-indicator").classList.add("hidden");
+    knownCommentIds.clear();
+    commentNodes.clear();
+    el("comments-list").innerHTML = '<div id="comments-empty" class="empty-state">댓글을 불러오는 중입니다...</div>';
+    isFirstRender = true;
+    unseenCount = 0;
+    el("jump-new-btn").classList.add("hidden");
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+      eventSource = null;
+    }
+    refreshFallback();
+    startStream();
+  }
+
+  function sortBoardPosts(posts) {
+    const arr = posts.slice();
+    if (boardPostsSort === "oldest") {
+      arr.sort((a, b) => (a.post_no || 0) - (b.post_no || 0));
+    } else if (boardPostsSort === "hot") {
+      arr.sort((a, b) => ((b.heat_score || 0) - (a.heat_score || 0)) || ((b.post_no || 0) - (a.post_no || 0)));
+    } else if (boardPostsSort === "active") {
+      arr.sort((a, b) => {
+        const ta = String(a.last_comment_at || a.created_at || "");
+        const tb = String(b.last_comment_at || b.created_at || "");
+        return tb.localeCompare(ta) || ((b.post_no || 0) - (a.post_no || 0));
+      });
+    } else {
+      arr.sort((a, b) => (b.post_no || 0) - (a.post_no || 0));
+    }
+    return arr;
+  }
+
+  function renderBoardPosts(state) {
+    const card = el("board-posts-card");
+    const list = el("board-posts-list");
+    const newBtn = el("btn-new-post");
+    if (!card || !list) return;
+    const posts = state.posts || [];
+    const allowMulti = Boolean(state.settings && state.settings.allow_multi_post);
+    const showCard = allowMulti || posts.length > 1;
+    card.classList.toggle("hidden", !showCard);
+    if (!showCard) return;
+
+    const sortSel = el("board-posts-sort");
+    if (sortSel && sortSel.value !== boardPostsSort) sortSel.value = boardPostsSort;
+
+    el("board-posts-count").textContent = `${posts.length}개`;
+    if (newBtn) {
+      newBtn.classList.toggle("hidden", !allowMulti || (state.session && state.session.status !== "active"));
+    }
+
+    const sortedPosts = sortBoardPosts(posts);
+    const activePid = state.post_id || (state.session && state.session.post_id) || null;
+    const totalPages = Math.max(1, Math.ceil(sortedPosts.length / BOARD_POSTS_PAGE_SIZE));
+    if (boardPostsPage < 1) boardPostsPage = 1;
+    if (boardPostsPage > totalPages) boardPostsPage = totalPages;
+    const startIdx = (boardPostsPage - 1) * BOARD_POSTS_PAGE_SIZE;
+    const pagePosts = sortedPosts.slice(startIdx, startIdx + BOARD_POSTS_PAGE_SIZE);
+
+    list.innerHTML = "";
+    for (const p of pagePosts) {
+      const li = document.createElement("li");
+      li.className = `board-post-row${p.post_id === activePid ? " active" : ""}`;
+      li.addEventListener("click", () => switchPost(p.post_id));
+
+      const left = document.createElement("div");
+      left.className = "board-post-left";
+      const no = document.createElement("span");
+      no.className = "board-post-no";
+      no.textContent = `#${p.post_no}`;
+      left.appendChild(no);
+      if (p.is_gaechu) left.appendChild(makeBadge("★", "badge-gaechu"));
+      const title = document.createElement("span");
+      title.className = "board-post-title";
+      title.textContent = String(p.title || p.topic || "(제목 없음)");
+      left.appendChild(title);
+      const cnt = document.createElement("span");
+      cnt.className = "board-post-cnt";
+      cnt.textContent = `[${p.comment_count || 0}]`;
+      left.appendChild(cnt);
+
+      const right = document.createElement("div");
+      right.className = "board-post-right";
+      const actSpan = document.createElement("span");
+      actSpan.className = "board-post-active";
+      actSpan.textContent = `활동 ${p.active_fighters ?? 0}명`;
+      const temp = document.createElement("span");
+      const h = typeof p.heat_score === "number" ? p.heat_score : 0;
+      const tCls = h >= 70 ? "temp-hot" : h >= 45 ? "temp-warm" : "temp-cool";
+      temp.className = `temp-pill ${tCls}`;
+      temp.textContent = `${h}°`;
+      const nick = document.createElement("span");
+      nick.className = "board-post-author";
+      nick.textContent = String(p.author_display_nick || "");
+      right.appendChild(nick);
+      right.appendChild(actSpan);
+      right.appendChild(temp);
+
+      li.appendChild(left);
+      li.appendChild(right);
+      list.appendChild(li);
+    }
+
+    const pager = el("board-posts-pager");
+    if (pager) {
+      pager.classList.toggle("hidden", posts.length === 0);
+      pager.innerHTML = "";
+      if (posts.length > 0) {
+        const makeBtn = (label, targetPage, disabled, active) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `pager-btn${active ? " active" : ""}`;
+          btn.textContent = label;
+          btn.disabled = disabled;
+          btn.addEventListener("click", () => {
+            if (targetPage === boardPostsPage || targetPage < 1 || targetPage > totalPages) return;
+            boardPostsPage = targetPage;
+            renderBoardPosts(currentState || state);
+          });
+          return btn;
+        };
+        pager.appendChild(makeBtn("이전", boardPostsPage - 1, boardPostsPage <= 1, false));
+        for (let pg = 1; pg <= totalPages; pg += 1) {
+          pager.appendChild(makeBtn(String(pg), pg, false, pg === boardPostsPage));
+        }
+        pager.appendChild(makeBtn("다음", boardPostsPage + 1, boardPostsPage >= totalPages, false));
+        const info = document.createElement("span");
+        info.className = "pager-info";
+        info.textContent = `${boardPostsPage} / ${totalPages} 페이지`;
+        pager.appendChild(info);
+      }
+    }
   }
 
   async function postJson(url, payload) {
@@ -256,7 +408,7 @@
     upBtn.dataset.role = "up";
     upBtn.addEventListener("click", async () => {
       try {
-        const out = await postJson("/api/user/vote", { target_type: "comment", target_id: c.id, vote_type: "up", nick: userNick() });
+        const out = await postJson("/api/user/vote", { target_type: "comment", target_id: c.id, vote_type: "up", nick: userNick(), post_id: currentPostId() });
         showToast(out.already_voted ? "이미 투표한 댓글입니다." : `댓글 #${c.id} 개추 완료`);
       } catch (err) {
         showToast(err.message, true);
@@ -270,7 +422,7 @@
     downBtn.dataset.role = "down";
     downBtn.addEventListener("click", async () => {
       try {
-        const out = await postJson("/api/user/vote", { target_type: "comment", target_id: c.id, vote_type: "down", nick: userNick() });
+        const out = await postJson("/api/user/vote", { target_type: "comment", target_id: c.id, vote_type: "down", nick: userNick(), post_id: currentPostId() });
         showToast(out.already_voted ? "이미 투표한 댓글입니다." : `댓글 #${c.id} 비추 완료`);
       } catch (err) {
         showToast(err.message, true);
@@ -429,6 +581,8 @@
       el("chk-auto-recruit").checked = Boolean(s.auto_recruit);
       el("chk-paused").checked = Boolean(s.paused);
       el("chk-limit-concurrent-only").checked = Boolean(s.limit_concurrent_only);
+      const mpChk = el("chk-allow-multi-post");
+      if (mpChk) mpChk.checked = Boolean(s.allow_multi_post);
       const spiceLabels = { mild: "순한맛", normal: "보통", hardcore: "하드코어" };
       const curSpice = s.spice_level || "hardcore";
       const spiceValEl = el("val-spice-level");
@@ -441,9 +595,12 @@
 
   function renderState(state) {
     currentState = state;
+    if (!selectedPostId && state.post_id) selectedPostId = state.post_id;
     const s = state.session;
     const st = state.stats;
     const cfg = state.settings || {};
+
+    renderBoardPosts(state);
 
     const viewer = state.viewer || {};
     const myIpPill = el("my-ip-pill");
@@ -486,9 +643,18 @@
         pill.className = "pill pill-live";
       }
     }
-    el("top-active").textContent = st.active_visitors > 0
-      ? `활성 유동 ${st.active_fighters}명 · 외부 ${st.active_visitors}명`
-      : `활성 유동 ${st.active_fighters}명`;
+    const boardActive = st.board_active_fighters ?? st.active_fighters ?? 0;
+    const postActive = st.post_active_fighters ?? boardActive;
+    const isMultiMode = Boolean(cfg.allow_multi_post || (state.posts && state.posts.length > 1));
+    if (isMultiMode) {
+      el("top-active").textContent = st.active_visitors > 0
+        ? `이 글 ${postActive}명 · 게시판 ${boardActive}명 · 외부 ${st.active_visitors}명`
+        : `이 글 ${postActive}명 · 게시판 ${boardActive}명`;
+    } else {
+      el("top-active").textContent = st.active_visitors > 0
+        ? `활성 유동 ${boardActive}명 · 외부 ${st.active_visitors}명`
+        : `활성 유동 ${boardActive}명`;
+    }
 
     el("gaechu-badge").classList.toggle("hidden", !s.is_gaechu);
     el("post-title").textContent = String(s.title || s.topic || "");
@@ -571,24 +737,28 @@
     syncCommentsIncremental(state.comments || []);
     renderAdminPanel(state);
 
-    el("stat-active").textContent = st.active_fighters;
+    el("stat-active").textContent = isMultiMode ? postActive : boardActive;
+    const activeLabelEl = el("stat-active-label");
+    if (activeLabelEl) {
+      activeLabelEl.textContent = isMultiMode ? `이 글 활동 (게시판 ${boardActive}명)` : "활성 유동";
+    }
     el("stat-retired").textContent = st.retired_fighters;
     el("stat-banned").textContent = st.banned_fighters;
     el("stat-reports").textContent = st.pending_reports;
 
     let heat = 0;
     let heatText = "완전히 식음";
-    const vit = state.vitality || null;
+    const vit = state.post_vitality || state.vitality || null;
     if (isLive) {
       if (vit && typeof vit.heat_score === "number") {
         heat = vit.heat_score;
         const repPct = Math.round((vit.repetition_score ?? 0) * 100);
         if (cfg.paused) heatText = "일시정지";
-        else if (vit.phase === "reignited") heatText = `재점화 중 (반복도 ${repPct}%)`;
-        else if (vit.phase === "blazing") heatText = `활활 타는 중 (반복도 ${repPct}%)`;
-        else if (vit.phase === "active") heatText = `꾸준히 리젠 중 (반복도 ${repPct}%)`;
-        else if (vit.phase === "cooling") heatText = `식어가는 중 (반복도 ${repPct}%)`;
-        else heatText = `자연 소멸 단계 (반복도 ${repPct}%)`;
+        else if (vit.phase === "reignited") heatText = `재점화 중 (${heat}°, 반복 ${repPct}%)`;
+        else if (vit.phase === "blazing") heatText = `활활 타는 중 (${heat}°, 반복 ${repPct}%)`;
+        else if (vit.phase === "active") heatText = `꾸준히 리젠 중 (${heat}°, 반복 ${repPct}%)`;
+        else if (vit.phase === "cooling") heatText = `식어가는 중 (${heat}°, 반복 ${repPct}%)`;
+        else heatText = `자연 소멸 단계 (${heat}°, 반복 ${repPct}%)`;
       } else {
         const totalOut = st.bored_fighters + st.banned_fighters;
         heat = Math.max(10, Math.min(100, Math.round(100 - totalOut * 12 + Math.min(st.comment_count, 25) * 1.2)));
@@ -598,6 +768,20 @@
     }
     el("heat-fill").style.width = `${heat}%`;
     el("heat-text").textContent = heatText;
+
+    const bWrap = el("board-heat-wrap");
+    const bVit = state.board_vitality || null;
+    const showBoardHeat = Boolean(cfg.allow_multi_post || (state.posts && state.posts.length > 1));
+    if (bWrap) {
+      bWrap.classList.toggle("hidden", !showBoardHeat);
+      if (showBoardHeat && bVit && typeof bVit.heat_score === "number") {
+        const bh = bVit.heat_score;
+        const ap = bVit.active_post_count ?? 0;
+        const phaseMap = { blazing: "활활", active: "활성", cooling: "식는 중", dying: "소멸", reignited: "재점화" };
+        el("board-heat-fill").style.width = `${bh}%`;
+        el("board-heat-text").textContent = `${phaseMap[bVit.phase] || bVit.phase} (${bh}°, 활성 글 ${ap}개)`;
+      }
+    }
 
     const spiceMap = { mild: "순한맛", normal: "보통", hardcore: "하드코어" };
     const capTxt = cfg.limit_concurrent_only
@@ -675,7 +859,8 @@
 
   async function refreshFallback() {
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
+      const qs = selectedPostId ? `?post_id=${encodeURIComponent(String(selectedPostId))}` : "";
+      const res = await fetch(`/api/state${qs}`, { cache: "no-store" });
       const data = await res.json();
       if (data.ok) renderState(data.data);
     } catch (_) {}
@@ -705,7 +890,8 @@
       setInterval(() => { if (!serverShutDown) refreshFallback(); }, 1500);
       return;
     }
-    const es = new EventSource("/api/stream");
+    const qs = selectedPostId ? `?post_id=${encodeURIComponent(String(selectedPostId))}` : "";
+    const es = new EventSource(`/api/stream${qs}`);
     eventSource = es;
     es.onopen = () => { if (!serverShutDown) setConnStatus(true, "실시간 연결됨"); };
     es.addEventListener("state", (ev) => {
@@ -743,16 +929,62 @@
   // Post voting
   el("btn-post-up").addEventListener("click", async () => {
     try {
-      const out = await postJson("/api/user/vote", { target_type: "post", target_id: 0, vote_type: "up", nick: userNick() });
-      showToast(out.already_voted ? "이미 원글에 투표했습니다." : "원글 개추 완료!");
+      const out = await postJson("/api/user/vote", { target_type: "post", target_id: currentPostId() || 0, post_id: currentPostId(), vote_type: "up", nick: userNick() });
+      showToast(out.already_voted ? "이미 이 글에 투표했습니다." : "게시글 개추 완료!");
     } catch (err) { showToast(err.message, true); }
   });
   el("btn-post-down").addEventListener("click", async () => {
     try {
-      const out = await postJson("/api/user/vote", { target_type: "post", target_id: 0, vote_type: "down", nick: userNick() });
-      showToast(out.already_voted ? "이미 원글에 투표했습니다." : "원글 비추 완료!");
+      const out = await postJson("/api/user/vote", { target_type: "post", target_id: currentPostId() || 0, post_id: currentPostId(), vote_type: "down", nick: userNick() });
+      showToast(out.already_voted ? "이미 이 글에 투표했습니다." : "게시글 비추 완료!");
     } catch (err) { showToast(err.message, true); }
   });
+
+  const newPostBtn = el("btn-new-post");
+  if (newPostBtn) {
+    newPostBtn.addEventListener("click", async () => {
+      const title = await openModal({
+        title: "새 게시글 작성",
+        desc: "게시판에 올릴 새 떡밥 제목을 입력하세요.",
+        showInput: true,
+        placeholder: "예: 야식으로 라면 vs 치킨 뭐가 나음?",
+        confirmText: "다음",
+      });
+      if (!title || !String(title).trim()) return;
+      const body = await openModal({
+        title: "새 게시글 본문",
+        desc: `제목: ${String(title).trim()} — 짧은 본문을 입력하세요.`,
+        showInput: true,
+        placeholder: "유동들 어그로 끌릴 만한 본문...",
+        confirmText: "글 등록",
+      });
+      if (!body || !String(body).trim()) return;
+      try {
+        const out = await postJson("/api/user/post", {
+          title: String(title).trim(),
+          body: String(body).trim(),
+          nick: userNick(),
+        });
+        showToast(`새 글 #${out.post_no} 등록 완료!`);
+        boardPostsPage = boardPostsSort === "oldest"
+          ? Math.max(1, Math.ceil((((currentState && currentState.posts ? currentState.posts.length : 0) + 1)) / BOARD_POSTS_PAGE_SIZE))
+          : 1;
+        switchPost(out.post_id);
+      } catch (err) { showToast(err.message, true); }
+    });
+  }
+
+  const sortSelEl = el("board-posts-sort");
+  if (sortSelEl) {
+    sortSelEl.value = boardPostsSort;
+    sortSelEl.addEventListener("change", (e) => {
+      const val = String(e.target.value || "newest");
+      boardPostsSort = VALID_POST_SORTS.has(val) ? val : "newest";
+      localStorage.setItem("dc_gallery_post_sort", boardPostsSort);
+      boardPostsPage = 1;
+      if (currentState) renderBoardPosts(currentState);
+    });
+  }
 
   // Scroll & composer helpers
   el("btn-scroll-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
@@ -769,7 +1001,7 @@
     const body = el("user-comment-body").value.trim();
     if (!body) { showToast("댓글 내용을 입력하세요.", true); return; }
     try {
-      await postJson("/api/user/comment", { body, parent_id: replyTargetId, nick: userNick() });
+      await postJson("/api/user/comment", { body, parent_id: replyTargetId, post_id: currentPostId(), nick: userNick() });
       el("user-comment-body").value = "";
       el("char-counter").textContent = "0자";
       setReplyTarget(null);
@@ -851,6 +1083,10 @@
     el("val-target-pool").textContent = e.target.checked ? `${poolVal}명 (제약 해제)` : `${poolVal}명`;
     saveAdminSettings({ limit_concurrent_only: e.target.checked });
   });
+  const mpChkEl = el("chk-allow-multi-post");
+  if (mpChkEl) {
+    mpChkEl.addEventListener("change", (e) => saveAdminSettings({ allow_multi_post: e.target.checked }));
+  }
 
   el("btn-spawn-request").addEventListener("click", async () => {
     const note = await openModal({
