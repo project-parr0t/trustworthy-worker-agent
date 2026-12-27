@@ -69,11 +69,13 @@ Use the slash command when you want to invoke the skill explicitly.
 
 ## Choose a mode
 
-Put the mode after `/epistemic-execution-audit` and before your request, or use
-the matching explicit user shortcut (`/trustworthy-agent-*`). Shortcut commands
-are for direct user invocation only; automatic selection still defaults to Light.
-A new task defaults to Light. A resumed task keeps its assignment. Quoting a
-mode name in the material under review leaves the current mode unchanged.
+**Light mode runs automatically by default** whenever this plugin is installed
+and enabled—no slash command is required (`/trustworthy-agent-light` is also
+available explicitly). Put another mode after `/epistemic-execution-audit` and
+before your request, or use its explicit user shortcut (`/trustworthy-agent-targeted`,
+`-heavy`, `-orchestrated`, `-swarm`, `-dogfighting`). All non-Light shortcuts
+are for direct user invocation only. A resumed task keeps its assignment.
+Quoting a mode name in the material under review leaves the current mode unchanged.
 
 | Mode | User command | When to use it | How it finishes |
 | --- | --- | --- | --- |

@@ -1150,7 +1150,7 @@ def is_authorized_dev_repo_git_command(cmd: str, user_input: str, state: dict[st
         return False
     if not (
         POLICY_MODIFY_VERB_PATTERN.search(unquoted_user)
-        or re.search(r"(\b(?:commit|stage|merge|sync)\b|커밋|반영|동기화)", unquoted_user, re.I)
+        or re.search(r"(\b(?:commit|stage|merge|sync|push)\b|커밋|반영|동기화|푸시)", unquoted_user, re.I)
     ):
         return False
     lower_user = unquoted_user.lower()
@@ -1175,6 +1175,15 @@ def is_authorized_dev_repo_git_command(cmd: str, user_input: str, state: dict[st
     if subcmd in {"add", "stage", "commit"}:
         return True
     if subcmd == "merge" and sub_idx + 1 < len(tokens) and tokens[sub_idx + 1] == "--ff-only":
+        return True
+    if subcmd == "push":
+        if not re.search(r"(\bpush\b|푸시)", unquoted_user, re.I):
+            return False
+        push_args = tokens[sub_idx + 1 :]
+        forbidden_flags = {"--force", "-f", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d"}
+        for arg in push_args:
+            if arg in forbidden_flags or arg.startswith("--force") or arg.startswith("+"):
+                return False
         return True
     return False
 
@@ -1494,7 +1503,8 @@ def handle_session_start(payload: dict[str, Any], state: dict[str, Any]) -> dict
                         "read-only locks, versioned direct-read Verify-Before-Write receipts, "
                         "target-bound anti-tampering, content-revision "
                         f"verification tracking, and pre-proposal self-audit checks. {RULE_REMINDER} "
-                        f"Load {ENTRY_SKILL} for new user tasks. Default to Light unless instructed otherwise."
+                        "Light mode is automatically active by default while this plugin is installed; "
+                        f"load {ENTRY_SKILL} for full mode workflows unless instructed otherwise."
                     )
                 }
             }

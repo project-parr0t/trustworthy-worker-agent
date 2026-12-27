@@ -6,16 +6,26 @@ description: Route user tasks through epistemic-execution-audit. Default to Ligh
 # Task routing
 
 Apply with [shared safeguards](AGENTS.md) from skill load through reporting.
-For a new top-level user task or direct Trustworthy Worker invocation, load
-**epistemic-execution-audit** once. Default to **Light**. A bare invocation
-uses the active goal or asks only for the missing objective. Resume the
-current assignment on continuation. Keep role-specific direct calls within
-their stated purpose.
+Whenever this plugin is installed and active, **Light mode is automatically
+active by default** for every new top-level user task—no slash command is
+required:
+
+1. Identify the requested result, constraints, and smallest decisive check,
+   reading relevant live sources first.
+2. Perform the work and challenge its most consequential assumption with
+   independent evidence or a contrasting case.
+3. Verify the actual outcome, fix gaps, and recheck before reporting.
+
+Load **epistemic-execution-audit** for full mode workflows or direct
+Trustworthy Worker invocations. A bare invocation uses the active goal or asks
+only for the missing objective. Resume the current assignment on continuation.
+Keep role-specific direct calls within their stated purpose.
 
 Honor explicit choices. Interpret instructions in context, ignoring quoted,
 negated and incidental names. Resolve incompatible requests before dispatch.
-Explicit user mode commands (`/trustworthy-agent-light`, `-targeted`, `-heavy`,
-`-orchestrated`, `-swarm`, `-dogfighting`) select that mode directly and must
+`/trustworthy-agent-light` explicitly invokes the automatic Light default;
+elevated and team commands (`/trustworthy-agent-targeted`, `-heavy`,
+`-orchestrated`, `-swarm`, `-dogfighting`) select those modes directly and must
 never be auto-selected.
 
 - **Prepare** or a mode recommendation request loads **trustworthy-prepare**

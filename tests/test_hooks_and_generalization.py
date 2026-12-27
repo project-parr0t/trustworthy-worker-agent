@@ -206,7 +206,11 @@ class TestManifestAndHygiene(unittest.TestCase):
                 self.assertIn(f"name: {skill_name}\n", header)
                 description = header.split("description:", 1)[1]
                 self.assertLessEqual(len(description), 1024)
-                self.assertRegex(description, r"(?i)never auto-select")
+                if skill_name == "trustworthy-agent-light":
+                    self.assertRegex(description, r"(?i)automatically active|automatic")
+                    self.assertNotRegex(description, r"(?i)never auto-select")
+                else:
+                    self.assertRegex(description, r"(?i)never auto-select")
                 self.assertLess(len(body.encode("utf-8")), 4096)
                 first_instruction = body.strip().split("\n\n")[1]
                 self.assertIn("](../../rules/AGENTS.md)", first_instruction)
@@ -215,6 +219,8 @@ class TestManifestAndHygiene(unittest.TestCase):
                 for link in re.findall(r"\]\(([^)]+)\)", body):
                     target_rel = link.split("#", 1)[0]
                     self.assertTrue((skill_md.parent / target_rel).is_file(), f"Broken link {link} in {skill_md}")
+        routing_rule = (REPO_ROOT / "rules" / "prepare-delegation.md").read_text(encoding="utf-8")
+        self.assertRegex(routing_rule, r"(?is)light mode is automatically\s+active by default")
 
 
 class TestMechanicalHooks(unittest.TestCase):
@@ -1408,12 +1414,22 @@ class TestMechanicalHooks(unittest.TestCase):
         self.assertEqual(pre_cmd(f'git -C "{dev_repo}" commit -S -m "Update plugin"', auth_prompt), "allow")
         self.assertEqual(pre_cmd(f'git -C "{dev_repo}" merge --ff-only origin/main', auth_prompt), "allow")
 
+        # Non-force push in external dev checkout requires explicit push/푸시 authorization.
+        push_prompt = "Push trustworthy-worker-agent changes to origin"
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" push origin main', push_prompt), "allow")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" push origin main', auth_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" push --force origin main', push_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" push -f origin main', push_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{dev_repo}" push origin +main', push_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{REPO_ROOT}" push origin main', push_prompt), "deny")
+
         # Disallowed git subcommands and plugin-install paths remain denied.
         self.assertEqual(pre_cmd(f'git -C "{dev_repo}" reset --hard HEAD~1', auth_prompt), "deny")
         self.assertEqual(pre_cmd(f'git -C "{REPO_ROOT}" commit -m "Tamper"', auth_prompt), "deny")
         fake_plugins_repo = self.base / ".gemini" / "config" / "plugins" / "trustworthy-worker-agent"
         fake_plugins_repo.mkdir(parents=True)
         self.assertEqual(pre_cmd(f'git -C "{fake_plugins_repo}" commit -m "Tamper"', auth_prompt), "deny")
+        self.assertEqual(pre_cmd(f'git -C "{fake_plugins_repo}" push origin main', push_prompt), "deny")
         self.assertEqual(pre_cmd(f'git -C "{dev_repo}" commit -m "No"', "Do not modify trustworthy-worker-agent"), "deny")
 
         # READ_ONLY mode blocks both official update and dev-repo git commands.

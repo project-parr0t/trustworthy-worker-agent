@@ -1,9 +1,9 @@
 ---
 name: trustworthy-agent-light
 description: >-
-  Explicit user slash command for Trustworthy Worker Agent Light mode only.
-  Never auto-select; automatic or unqualified requests use
-  epistemic-execution-audit (which defaults to Light).
+  Light mode for Trustworthy Worker Agent. Automatically active by default
+  whenever this plugin is installed and enabled; /trustworthy-agent-light also
+  invokes it explicitly.
 ---
 
 # Trustworthy Agent — Light
