@@ -1,17 +1,19 @@
-"""Offline transport and host-event tests. No real CLI credentials or provider calls."""
+#!/usr/bin/env python3
+"""Offline transport and host-event tests. Zero live sockets, credentials, or provider calls."""
+
 import concurrent.futures
 import contextlib
-import http.server
+import http.client
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
+import urllib.error
+from pathlib import Path
 from unittest.mock import patch
 
 from test_hooks_and_generalization import REPO_ROOT, run_hook
@@ -22,6 +24,20 @@ relay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(relay)
 
 
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self, _amt: int | None = None) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        pass
+
+
 class ProxyTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -29,8 +45,8 @@ class ProxyTests(unittest.TestCase):
         self.base = Path(temp.name)
         self.packet = self.base / "한글 packet.json"
         self.directory = self.base / (self.packet.name + ".result")
-        self.prompt = "다음 줄을 그대로 확인해 주세요.\n'$variable & | ; ✨'"
-        self.answer = "대상 모델의 답변\r\n  exact trailing whitespace  \n"
+        self.prompt = "Verify this exact line.\n'$variable & | ;'"
+        self.answer = "Model reply\r\n  exact trailing whitespace  \n"
         self.claude = {"type": "result", "subtype": "success", "is_error": False,
                        "modelUsage": {"claude-sonnet-4-6": {}}, "result": self.answer}
         self.write_packet()
@@ -60,6 +76,7 @@ class ProxyTests(unittest.TestCase):
             self.assertIn("--strict-mcp-config", argv)
             self.assertIn("--disallowedTools", argv)
             return subprocess.CompletedProcess(argv, 0, relay.encode(self.claude))
+
         with patch.object(relay.shutil, "which", return_value=sys.executable), \
                 patch.object(relay.subprocess, "run", side_effect=cli) as process:
             result = self.cli()
@@ -115,68 +132,86 @@ class ProxyTests(unittest.TestCase):
 
     def test_single_reservation_under_concurrency(self):
         packet, sha = relay.read_packet(self.packet, "claude")
+
         def start(_):
             try:
                 relay.run(packet, sha, self.directory, 10)
                 return True
             except relay.RelayError:
                 return False
+
         with patch.object(relay, "call_claude", return_value=(self.answer, "sonnet", {})) as call:
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                 self.assertEqual(sum(pool.map(start, range(5))), 1)
             call.assert_called_once()
         self.assertTrue(relay.verify(packet, sha, self.directory)["receipt"])
 
-    def test_opencodex_http_entrypoint_and_failures(self):
+    def test_opencodex_http_transport_and_failures(self):
         received = []
         message = {"role": "assistant", "content": self.answer}
         reply = {"model": "gpt-example", "choices": [{"finish_reason": "stop", "message": message}]}
+        status_box = {"code": 200}
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_):
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self, _limit: int | None = None) -> bytes:
+                return self._body
+
+        class _FakeConn:
+            def __init__(self, host: str, port: int | None, timeout: float | None = None) -> None:
+                self.host = host
+                self.port = port
+
+            def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None) -> None:
+                received.append((method, self.host, self.port, path, (headers or {}).get("Authorization"), json.loads((body or b"{}").decode("utf-8"))))
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp(status_box["code"], relay.encode(reply))
+
+            def close(self) -> None:
                 pass
 
-            def do_POST(self):
-                received.append((self.path, self.headers.get("Authorization"),
-                                 json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.send_response(self.server.status)
-                self.end_headers()
-                self.wfile.write(relay.encode(reply))
-
-        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.status = 200
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                env = dict(os.environ, TWA_OPENCODEX_API_KEY="test-token",
-                           TWA_OPENCODEX_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions")
-                def invoke():
-                    return subprocess.run([sys.executable, str(SCRIPT), "run", "--provider", "opencodex",
-                                           "--packet", str(self.packet)], env=env, capture_output=True, timeout=10)
-                self.write_packet("opencodex", "gpt-example", effort="medium")
-                proc = invoke()
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                result = json.loads(proc.stdout)
-                self.assertEqual(Path(result["answer"]).read_bytes(), self.answer.encode())
-                self.assertEqual(self.cli("--receipt", result["receipt"], provider="opencodex", action="verify"), result)
-                self.assertEqual(received, [("/v1/chat/completions", "Bearer test-token",
-                    {"model": "gpt-example", "stream": False, "reasoning_effort": "medium",
-                     "messages": [{"role": "user", "content": self.prompt}]})])
-                for i, (code, model, finish) in enumerate(((200, "different", "stop"), (200, "gpt-example", "length"),
-                                                           (200, "gpt-example", "tool_calls"), (401, "gpt-example", "stop"))):
-                    server.status = code
-                    reply["model"] = model
-                    reply["choices"][0]["finish_reason"] = finish
-                    self.packet = self.base / f"bad{i}.json"
-                    self.write_packet("opencodex", "gpt-example")
-                    proc = invoke()
-                    self.assertEqual(proc.returncode, 1)
-                    self.assertNotIn(b"test-token", proc.stderr)
-                    self.assertEqual(proc.stdout, b"")
-                self.assertEqual(len(received), 5)
-            finally:
-                server.shutdown()
-                thread.join()
+        env = {"TWA_OPENCODEX_API_KEY": "test-token", "TWA_OPENCODEX_URL": "http://127.0.0.1:10100/v1/chat/completions"}
+        with patch.dict(os.environ, env, clear=False), patch.object(relay.http.client, "HTTPConnection", _FakeConn):
+            self.write_packet("opencodex", "gpt-example", effort="medium")
+            result = self.cli(provider="opencodex")
+            self.assertEqual(Path(result["answer"]).read_bytes(), self.answer.encode())
+            self.assertEqual(self.cli("--receipt", result["receipt"], provider="opencodex", action="verify"), result)
+            self.assertEqual(
+                received,
+                [
+                    (
+                        "POST",
+                        "127.0.0.1",
+                        10100,
+                        "/v1/chat/completions",
+                        "Bearer test-token",
+                        {
+                            "model": "gpt-example",
+                            "stream": False,
+                            "reasoning_effort": "medium",
+                            "messages": [{"role": "user", "content": self.prompt}],
+                        },
+                    )
+                ],
+            )
+            for i, (code, model, finish) in enumerate((
+                (200, "different", "stop"),
+                (200, "gpt-example", "length"),
+                (200, "gpt-example", "tool_calls"),
+                (401, "gpt-example", "stop"),
+            )):
+                status_box["code"] = code
+                reply["model"] = model
+                reply["choices"][0]["finish_reason"] = finish
+                self.packet = self.base / f"bad{i}.json"
+                self.write_packet("opencodex", "gpt-example")
+                err = self.cli(provider="opencodex", success=False)
+                self.assertNotIn("test-token", err)
+            self.assertEqual(len(received), 5)
 
 
 class HostTests(unittest.TestCase):
@@ -195,10 +230,12 @@ class HostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             workspace, data = Path(d) / "workspace", Path(d) / "state"
             workspace.mkdir()
+
             def dispatch(items, event="PreToolUse", prompt="Implement"):
                 return run_hook({"hookEventName": event, "conversationId": "mixed", "cwd": str(workspace),
                                  "lastUserInput": prompt, "toolCall": {"name": "invoke_subagent", "id": "s",
                                  "args": {"Subagents": items}}}, plugin_data=data)
+
             specs = [{"TypeName": p + "-proxy", "Prompt": "Relay only", "Role": "Auditor " + p}
                      for p in relay.PROVIDERS]
             self.assertEqual(dispatch(specs)["decision"], "allow")
@@ -229,6 +266,7 @@ class HostTests(unittest.TestCase):
             def turn(prompt):
                 return str(run_hook({"hookEventName": "PreInvocation", "conversationId": "review",
                                      "invocationNum": 0, "lastUserInput": prompt}, plugin_data=Path(d)))
+
             self.assertIn("READ_ONLY_AUDIT_LOCK", turn("1:1 전수 검토만 해줘."))
             self.assertIn("FIDELITY_LOCK", turn("계속해"))
             self.assertIn("FIDELITY_LOCK", turn("Proceed."))
@@ -240,9 +278,11 @@ class HostTests(unittest.TestCase):
                 run_hook({"hookEventName": "PostToolUse", "conversationId": "test", "error": error,
                           "toolCall": {"name": "run_command", "args": {"CommandLine": command}}},
                          plugin_data=Path(d))
+
             def state():
                 return str(run_hook({"hookEventName": "PreInvocation", "conversationId": "test",
                                      "invocationNum": 0, "lastUserInput": "continue"}, plugin_data=Path(d)))
+
             post("python -m unittest", "1 failure")
             post("python -m py_compile calc.py")
             self.assertIn("FAILED_VERIFICATION_UNRESOLVED", state())

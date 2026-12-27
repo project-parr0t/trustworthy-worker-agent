@@ -1,14 +1,21 @@
-"""Exercise the final-round checker through its offline CLI."""
+#!/usr/bin/env python3
+"""Exercise the final-round checker in-process (plus 1 offline CLI smoke test)."""
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "skills/epistemic-execution-audit/scripts/panel_record.py"
+sys.path.insert(0, str(SCRIPT.parent))
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/epistemic-execution-audit/scripts/panel_record.py"
+import panel_record  # noqa: E402
 
 
 def review(peer):
@@ -19,11 +26,11 @@ def review(peer):
 
 def panel(mode="Swarm", size=2):
     members = [
-        dict(id=f"P{i}", perspective=f"전문 분야 {i}", opening=f"Assessment {i}", revision="안 2",
+        dict(id=f"P{i}", perspective=f"Perspective {i}", opening=f"Assessment {i}", revision="Rev 2",
              decision="clear" if mode == "Swarm" else "agree", reviews=[review(f"P{(i + 1) % size}")])
         for i in range(size)
     ]
-    return dict(mode=mode, revision="안 2", participants=members, board_available=True, channel="board")
+    return dict(mode=mode, revision="Rev 2", participants=members, board_available=True, channel="board")
 
 
 class PanelTests(unittest.TestCase):
@@ -32,15 +39,24 @@ class PanelTests(unittest.TestCase):
             path = Path(tmp) / "final round.json"
             if data is not None:
                 path.write_bytes(data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode())
-            run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(path)],
-                                 capture_output=True, timeout=10)
-        self.assertEqual(run.stderr, b"")
-        result = json.loads(run.stdout)
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(sys, "argv", ["panel_record.py", str(path)]), redirect_stdout(out), redirect_stderr(err):
+                rc = panel_record.main()
+        self.assertEqual(err.getvalue(), "")
+        result = json.loads(out.getvalue())
         self.assertEqual(result["status"], status, result)
-        self.assertEqual(run.returncode, int(status == "BLOCKED"))
+        self.assertEqual(rc, int(status == "BLOCKED"))
         if status == "BLOCKED":
             self.assertTrue(result["reason"])
         return result
+
+    def test_cli_subprocess_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "round.json"
+            path.write_bytes(json.dumps(panel()).encode())
+            run = subprocess.run([sys.executable, "-B", str(SCRIPT), str(path)], capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["status"], "COMPLETE")
 
     def test_swarm_reports_findings_and_disagreement(self):
         data = panel()
@@ -54,20 +70,20 @@ class PanelTests(unittest.TestCase):
 
     def test_consensus_requires_unanimity_and_closure_on_the_same_candidate(self):
         data = panel("swarm_dogfighting", 3)
-        self.assertEqual(self.check(data, "CONSENSUS")["revision"], "안 2")
+        self.assertEqual(self.check(data, "CONSENSUS")["revision"], "Rev 2")
         last = data["participants"][-1]
         last["decision"] = "disagree"
         self.check(data)
         last["decision"] = "agree"
-        last["revision"] = "안 1"
+        last["revision"] = "Rev 1"
         self.check(data)
-        last["revision"] = "안 2"
+        last["revision"] = "Rev 2"
         last["reviews"][0]["resolution"] = "open"
         self.check(data)
 
     def test_participants_are_distinct_and_accountable(self):
         self.check(panel(size=1))
-        for update in (dict(id=" p0 "), dict(perspective=" 전문 분야 0 "), dict(opening=" "),
+        for update in (dict(id=" p0 "), dict(perspective=" Perspective 0 "), dict(opening=" "),
                        dict(decision=True), dict(reviews=[]), dict(reviews={}), dict(revision=1)):
             with self.subTest(update=update):
                 data = panel()
